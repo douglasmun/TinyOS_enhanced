@@ -1,0 +1,267 @@
+/*=============================================================================
+ *  reclaim.c - TinyOS Page Accessed-Bit Reclamation Sweep (phase 1: measure)
+ *=============================================================================
+ *
+ * PURPOSE:
+ *   Measurement-only sweep of PAE PTE accessed bits to estimate the active
+ *   working set. Reads-and-clears PAE_ACCESSED over candidate pages and keeps
+ *   counters. Frees/unmaps/moves nothing. See doc/RECLAIM_SWEEP_DESIGN.md and
+ *   the prior art it adapts (Win3.1 core/kernel/3GLRU.ASM:lrusweep, 1987).
+ *===========================================================================*/
+
+#include "reclaim.h"
+#include "paging.h"
+#include "pmm.h"
+#include "kprintf.h"   /* kprintf(), kdbg(), kdbg_enabled */
+
+/*----------------------------------------------------------------------------
+ * File-static state (counters-in-static-storage pattern, cf. supervisor.c).
+ *--------------------------------------------------------------------------*/
+static uint32_t reclaim_interval_ticks = RECLAIM_DEFAULT_INTERVAL_TICKS;
+static uint32_t reclaim_last_working_set = 0;  /* accessed pages, last sweep */
+static uint32_t reclaim_last_scanned     = 0;  /* present pages, last sweep  */
+static uint32_t reclaim_sweep_count      = 0;  /* sweeps completed           */
+
+/* Candidate VA window. Start just above the identity-mapped kernel region
+ * (nothing below PMM_MAX_BYTES is ever a reclamation candidate). The end is a
+ * bounded phase-1 scan ceiling; a later phase replaces the range scan with an
+ * explicit candidate-frame list (the modern analogue of the old LRU chain). */
+#define RECLAIM_SCAN_START ((uint32_t)PMM_MAX_BYTES)
+#define RECLAIM_SCAN_END   (0xC0000000u)            /* up to 3 GiB, exclusive */
+#define RECLAIM_PAGE_STEP  ((uint32_t)PMM_PAGE_SIZE)
+
+/* Bound the work per sweep so a bottom-half pass is never pathologically long.
+ * At 4 KiB/page this caps one sweep at 64 MiB of VA examined; the window is
+ * resumed on the next sweep via a saved cursor. */
+#define RECLAIM_MAX_PAGES_PER_SWEEP 16384u
+static uint32_t reclaim_cursor = RECLAIM_SCAN_START;
+
+/*----------------------------------------------------------------------------
+ * reclaim_page_is_candidate - phase-1 inclusion test for one PTE.
+ *   Candidate = present, user page, not global, not sealed.
+ *   Global/sealed/identity-map kernel pages are never reclaimable (design §6).
+ *--------------------------------------------------------------------------*/
+static int reclaim_page_is_candidate(pae_pte_t pte)
+{
+    if (!(pte & PAE_PRESENT)) {
+        return 0;
+    }
+    if (!(pte & PAE_USER)) {
+        return 0;   /* kernel page: out of scope for phase 1 */
+    }
+    if (pte & (PAE_GLOBAL | PAE_SEALED)) {
+        return 0;   /* never a reclamation candidate */
+    }
+    return 1;
+}
+
+void reclaim_init(void)
+{
+    reclaim_interval_ticks   = RECLAIM_DEFAULT_INTERVAL_TICKS;
+    reclaim_last_working_set = 0;
+    reclaim_last_scanned     = 0;
+    reclaim_sweep_count      = 0;
+    reclaim_cursor           = RECLAIM_SCAN_START;
+}
+
+/*----------------------------------------------------------------------------
+ * reclaim_sweep - one measurement pass.
+ *   For each present candidate page in a bounded slice of the window, test and
+ *   clear PAE_ACCESSED; count how many were set. Resume from a saved cursor so
+ *   the whole window is covered across successive sweeps. No TLB flush (phase
+ *   1 tolerates the resulting undercount; see design §5).
+ *--------------------------------------------------------------------------*/
+void reclaim_sweep(void)
+{
+    uint32_t scanned  = 0;
+    uint32_t accessed = 0;
+    uint32_t examined = 0;
+    uint32_t virt     = reclaim_cursor;
+
+    while (virt < RECLAIM_SCAN_END && examined < RECLAIM_MAX_PAGES_PER_SWEEP) {
+        pae_pte_t *pte = pae_get_pte(virt);
+        if (pte != 0) {
+            pae_pte_t v = *pte;
+            if (reclaim_page_is_candidate(v)) {
+                scanned++;
+                /* Test-and-clear the accessed bit atomically w.r.t. interrupts.
+                 * pae_clear_accessed() re-reads under a critical section and
+                 * returns whether the bit was set, so it is the authority on
+                 * the count -- not the stale read above (which may race the
+                 * CPU's microcode A-bit update between here and the store). */
+                if (pae_clear_accessed(pte, virt)) {
+                    accessed++;
+                }
+            }
+        }
+        virt += RECLAIM_PAGE_STEP;
+        examined++;
+    }
+
+    /* Advance / wrap the cursor for the next slice. */
+    reclaim_cursor = (virt >= RECLAIM_SCAN_END) ? RECLAIM_SCAN_START : virt;
+
+    reclaim_last_scanned     = scanned;
+    reclaim_last_working_set = accessed;
+    reclaim_sweep_count++;
+
+    /* Trace only; runtime-gated. Never a security verdict, so not kprintf. */
+    if (kdbg_enabled) {
+        kdbg("[reclaim] sweep %u: scanned=%u accessed=%u cursor=%x\n",
+             reclaim_sweep_count, scanned, accessed, reclaim_cursor);
+    }
+}
+
+uint32_t reclaim_working_set_pages(void) { return reclaim_last_working_set; }
+uint32_t reclaim_pages_scanned(void)     { return reclaim_last_scanned; }
+uint32_t reclaim_sweeps_completed(void)  { return reclaim_sweep_count; }
+
+void reclaim_set_interval(uint32_t ticks) { reclaim_interval_ticks = ticks; }
+uint32_t reclaim_get_interval(void)       { return reclaim_interval_ticks; }
+
+/*============================================================================
+ * Self-test (verify-reclaim.sh only; not in the shell command table).
+ *==========================================================================*/
+#ifdef TINYOS_FAULT_INJECT
+
+#include "critical.h"  /* CRITICAL_SECTION_ENTER/EXIT (selftest bit-seed) */
+
+/* A scratch VA inside the candidate window, chosen to not collide with the
+ * identity map or any live user mapping. 2 GiB + 64 KiB. */
+#define RECLAIM_TEST_VA 0x80010000u
+
+static void reclaim_test_line(const char *name, int ok)
+{
+    kprintf("[RECLAIM] %s: %s\n", name, ok ? "PASS" : "FAIL");
+}
+
+/*
+ * The self-test validates the sweep's bit mechanics directly, with no reliance
+ * on the periodic timer hook (per design: the harness must not assume the hook
+ * already ran). It maps one user scratch page, drives the accessed bit by hand
+ * and by a real memory touch, and checks every transition the sweep depends on.
+ */
+void reclaim_selftest(void)
+{
+    int all_ok = 1;
+    int ok;
+
+    uint32_t frame = pmm_alloc();
+    if (frame == 0) {
+        kprintf("[RECLAIM] alloc scratch frame: FAIL\n");
+        kprintf("[RECLAIM] VERDICT: FAIL\n");
+        return;
+    }
+
+    /* Map as a user data page so it qualifies as a reclamation candidate. */
+    pae_map_page(RECLAIM_TEST_VA, (uint64_t)frame,
+                 PAE_PRESENT | PAE_READWRITE | PAE_USER);
+
+    pae_pte_t *pte = pae_get_pte(RECLAIM_TEST_VA);
+    ok = (pte != 0);
+    reclaim_test_line("pte resolves", ok);
+    all_ok &= ok;
+    if (!pte) {
+        pae_unmap_page(RECLAIM_TEST_VA);
+        pmm_free(frame);
+        kprintf("[RECLAIM] VERDICT: FAIL\n");
+        return;
+    }
+
+    /* 1. Candidate classification: present + user + !global + !sealed. */
+    ok = reclaim_page_is_candidate(*pte);
+    reclaim_test_line("user page is candidate", ok);
+    all_ok &= ok;
+
+    /* 2. A sealed/global page must be excluded. */
+    ok = !reclaim_page_is_candidate((*pte) | PAE_SEALED)
+      && !reclaim_page_is_candidate((*pte) | PAE_GLOBAL);
+    reclaim_test_line("sealed/global excluded", ok);
+    all_ok &= ok;
+
+    /* 3. Seed the accessed bit by hand, sweep, confirm it is counted+cleared.
+     * Set it under a critical section so the 64-bit RMW can't tear against an
+     * interrupt, mirroring the sweep's pae_clear_accessed() convention. */
+    CRITICAL_SECTION_ENTER();
+    *pte |= PAE_ACCESSED;
+    CRITICAL_SECTION_EXIT();
+    reclaim_cursor = RECLAIM_SCAN_START;   /* ensure the window covers our VA */
+    uint32_t ws_before = 0;
+    {
+        /* Walk the whole window deterministically for the test, ignoring the
+         * per-slice cap, so a single call observes our page regardless of size.
+         * We call reclaim_sweep repeatedly until the cursor wraps. */
+        uint32_t guard = 0;
+        do {
+            reclaim_sweep();
+            ws_before += reclaim_working_set_pages();
+            guard++;
+        } while (reclaim_cursor != RECLAIM_SCAN_START && guard < 1024);
+    }
+    ok = (ws_before >= 1) && !((*pte) & PAE_ACCESSED);
+    reclaim_test_line("hand-set accessed counted and cleared", ok);
+    all_ok &= ok;
+
+    /* 4. Idle decay: with the bit now clear and no touch, a full pass must not
+     *    re-count this page as accessed. We drive a full window of sweeps, then
+     *    check our page specifically. (A window-wide working-set total would be
+     *    meaningless here -- other live pages legitimately set it nonzero -- so
+     *    the assertion is on our PTE, not on a count.) */
+    {
+        uint32_t guard = 0;
+        reclaim_cursor = RECLAIM_SCAN_START;
+        do {
+            reclaim_sweep();
+            guard++;
+        } while (reclaim_cursor != RECLAIM_SCAN_START && guard < 1024);
+    }
+    ok = !((*pte) & PAE_ACCESSED);
+    reclaim_test_line("idle page stays not-accessed", ok);
+    all_ok &= ok;
+
+    /* 5. Real access sets the hardware bit again. Touch the page via its VA. */
+    volatile uint8_t *p = (volatile uint8_t *)RECLAIM_TEST_VA;
+    *p = 0xA5;
+    (void)*p;
+    ok = ((*pte) & PAE_ACCESSED) != 0;
+    reclaim_test_line("hardware sets accessed on touch", ok);
+    all_ok &= ok;
+
+    /* 6. Invariant that the debug build asserts every sweep: ws <= scanned. */
+    reclaim_cursor = RECLAIM_SCAN_START;
+    reclaim_sweep();
+    ok = reclaim_working_set_pages() <= reclaim_pages_scanned();
+    reclaim_test_line("working_set <= scanned", ok);
+    all_ok &= ok;
+
+    /* 7. F-001 regression: the accessed-bit RMW must run with interrupts
+     *    masked, so the two 32-bit halves of the 64-bit PTE store can never be
+     *    split by an interrupt (torn write). We assert the invariant directly
+     *    via the fault-inject probe rather than trying to race a real IRQ into
+     *    the one-instruction tear window.
+     *    FAIL-FIRST: on the pre-fix code (plain `*pte = v & ~PAE_ACCESSED`, no
+     *    critical section) the probe records 0 (not masked) and this FAILs;
+     *    with the fix it records 1 and PASSes. */
+    pae_f001_probe_reset();
+    CRITICAL_SECTION_ENTER();
+    *pte |= PAE_ACCESSED;          /* seed so pae_clear_accessed takes the store path */
+    CRITICAL_SECTION_EXIT();
+    reclaim_cursor = RECLAIM_SCAN_START;
+    {
+        uint32_t guard = 0;
+        do {
+            reclaim_sweep();
+            guard++;
+        } while (reclaim_cursor != RECLAIM_SCAN_START && guard < 1024);
+    }
+    ok = (pae_f001_probe_masked_at_store() == 1);
+    reclaim_test_line("F-001 accessed-bit RMW runs interrupts-masked", ok);
+    all_ok &= ok;
+
+    pae_unmap_page(RECLAIM_TEST_VA);
+    pmm_free(frame);
+
+    kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
+}
+
+#endif /* TINYOS_FAULT_INJECT */

@@ -1683,6 +1683,58 @@ int pae_seal_memory(uint32_t vaddr_start, uint32_t size) {
     return pae_seal_memory_in(pae_default_pdpt_phys(), vaddr_start, size);
 }
 
+#ifdef TINYOS_FAULT_INJECT
+/* F-001 regression instrumentation (fault-inject builds only). Records whether
+ * interrupts were masked at the instant pae_clear_accessed() performs its
+ * 64-bit PTE store -- the torn-write hazard window. The selftest in reclaim.c
+ * reads this via pae_f001_probe_masked_at_store(). This whole block is absent
+ * from production builds. */
+static volatile int f001_probe_masked_at_store = -1;  /* -1 = probe never fired */
+#define F001_PROBE_ON_STORE()  (f001_probe_masked_at_store = critical_section_is_active() ? 1 : 0)
+void pae_f001_probe_reset(void)            { f001_probe_masked_at_store = -1; }
+int  pae_f001_probe_masked_at_store(void)  { return f001_probe_masked_at_store; }
+#else
+#define F001_PROBE_ON_STORE()  ((void)0)
+#endif
+
+/**
+ * @brief Atomically clear PAE_ACCESSED on a live PTE and invalidate its TLB.
+ *
+ * Read-modify-write of a live 64-bit PAE PTE. The whole RMW runs inside one
+ * critical section (not just the store) so an interrupt can never observe a
+ * torn 64-bit entry on this -m32 single-core target -- same hazard class as
+ * SECURITY FIX (Issue 7.1); see pae_atomic_write_pte(). Returns non-zero if
+ * the accessed bit was set (and has now been cleared), zero otherwise.
+ *
+ * Intended for the reclamation sweep; frees/unmaps/moves nothing.
+ */
+int pae_clear_accessed(volatile pae_pte_t* pte, uint32_t virt) {
+    int was_set;
+    CRITICAL_SECTION_ENTER();
+    pae_pte_t v = *pte;
+    was_set = (v & PAE_ACCESSED) != 0;
+    if (was_set) {
+        /* F-001 regression probe (fault-inject builds only, compiled out of
+         * production). The torn-write hazard is the 64-bit store below, split
+         * into two 32-bit stores under -m32; the fix is that this whole RMW
+         * runs with interrupts masked. Record the masking state AT the store
+         * so the selftest can assert the invariant directly, rather than
+         * relying on an interrupt landing in the one-instruction tear window.
+         * See reclaim.c step 7 (reclaim_selftest). */
+        F001_PROBE_ON_STORE();
+        *pte = v & ~((pae_pte_t)PAE_ACCESSED);
+        /* Flush inside the section, mirroring the seal path: no interruptible
+         * gap between the cleared PTE and its stale TLB entry. */
+        uint32_t cr0;
+        __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+        if (cr0 & (1u << 31)) {
+            __asm__ volatile("invlpg (%0)" :: "r"(virt) : "memory");
+        }
+    }
+    CRITICAL_SECTION_EXIT();
+    return was_set;
+}
+
 /**
  * @brief Check if a memory region is sealed in a target PDPT
  */
