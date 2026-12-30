@@ -39,6 +39,10 @@ void reclaim_init(void);
  * the timer bottom-half (timer_softirq_run), i.e. ktimerd task context. */
 void reclaim_sweep(void);
 
+/* Register the periodic phase-1 measurement sweep on ktimer. Call once at
+ * boot, after ktimer_init(). The sweep re-arms itself. */
+void reclaim_timer_start(void);
+
 /* Working-set estimate from the most recently completed sweep: number of
  * candidate pages whose accessed bit was set since the previous sweep. */
 uint32_t reclaim_working_set_pages(void);

@@ -11,6 +11,8 @@
 #include "pic.h"
 #include "pit.h"
 #include "time.h"
+#include "ktimer.h"
+#include "reclaim.h"
 #include "net.h"
 #include "dns.h"
 #include "dhcp.h"
@@ -1221,6 +1223,9 @@ void kernel_main(uint32_t magic, uint32_t info_ptr) {
         kprintf("ERROR: Failed to create Idle task\n");
         for(;;) __asm__ volatile("hlt");
     }
+
+    ktimer_init();          /* timer registration API; before ktimerd */
+    reclaim_timer_start();  /* 1 Hz phase-1 measurement sweep (self re-arms) */
 
     /* Create ktimerd - runs the deferred timer bottom-half (tcp/dhcp/EDR/
      * reseed) in task context so it can't corrupt interrupted computations. */
