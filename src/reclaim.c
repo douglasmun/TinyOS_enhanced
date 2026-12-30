@@ -12,6 +12,7 @@
 #include "reclaim.h"
 #include "paging.h"
 #include "pmm.h"
+#include "ktimer.h"
 #include "kprintf.h"   /* kprintf(), kdbg(), kdbg_enabled */
 
 /*----------------------------------------------------------------------------
@@ -265,3 +266,17 @@ void reclaim_selftest(void)
 }
 
 #endif /* TINYOS_FAULT_INJECT */
+
+#define RECLAIM_SWEEP_INTERVAL_MS 1000   /* 1 s measurement cadence */
+
+static void reclaim_timer_cb(void *arg) {
+    (void)arg;
+    reclaim_sweep();                     /* phase-1: measure only */
+    /* Self re-arm. Pool-full returns 0 and simply skips a cycle; the next
+     * successful add resumes cadence. Phase-2 will gate + decay this. */
+    ktimer_add(RECLAIM_SWEEP_INTERVAL_MS, reclaim_timer_cb, NULL);
+}
+
+void reclaim_timer_start(void) {
+    ktimer_add(RECLAIM_SWEEP_INTERVAL_MS, reclaim_timer_cb, NULL);
+}
