@@ -333,6 +333,25 @@ void ktimer_selftest(void) {
         all_ok &= ok;
     }
 
+    /* Task 7: fill the pool; the next add returns 0 and leaves the chain and
+     * free-list intact (Review Focus #5). */
+    {
+        int ok = 1;
+        ktimer_init();
+        for (int i = 0; i < KTIMER_MAX; i++) {
+            ktimer_id_t id = ktimer_add((uint32_t)((i + 1) * 10), (ktimer_fn_t)0, 0);
+            if (id == 0) { ok = 0; }        /* all KTIMER_MAX must succeed */
+        }
+        int chain_before = kt_chain_count();
+        ktimer_id_t overflow = ktimer_add(10, (ktimer_fn_t)0, 0);
+        ok &= (overflow == 0);              /* 33rd add fails */
+        ok &= (kt_chain_count() == chain_before);   /* chain untouched */
+        ok &= (kt_chain_count() == KTIMER_MAX);
+        ok &= (kt_free_count() == 0);       /* free-list empty, not corrupt */
+        kt_test_line("pool exhaustion leaves list intact", ok);
+        all_ok &= ok;
+    }
+
     kprintf("[KTIMER] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 #endif /* TINYOS_FAULT_INJECT */
