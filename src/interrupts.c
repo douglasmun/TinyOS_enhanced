@@ -17,6 +17,7 @@
 #include "process.h" /* For task_current() */
 #include "edr_advanced.h" /* EDR Phase 3: Advanced detection */
 #include "crypto.h" /* For csprng_periodic_reseed() */
+#include "ktimer.h" /* ktimer_service() one-shot timers */
 
 /*=============================================================================
  * EXTERNAL FUNCTION: e1000_poll_rx
@@ -107,6 +108,14 @@ void timer_softirq_run(void) {
     if (!pending) {
         return;
     }
+
+    /* Drive registered one-shot timers. elapsed computed here so ktimer stays
+     * pure; last_serviced is task-context-only (no ISR access). Unsigned
+     * subtraction wraps correctly across the tick-counter rollover. */
+    static uint32_t last_serviced = 0;
+    uint32_t elapsed = now_ticks - last_serviced;
+    last_serviced = now_ticks;
+    ktimer_service(elapsed);
 
     /* TCP / DHCP periodic timers (10ms per tick at 100Hz). */
     tcp_tick(now_ticks * 10);
