@@ -22,10 +22,6 @@
 
 #include <stdint.h>
 
-/* Default sweep cadence, in 100 Hz PIT ticks. 0 disables the sweep.
- * 400 ticks ~= 4 s. Tunable at runtime via reclaim_set_interval(). */
-#define RECLAIM_DEFAULT_INTERVAL_TICKS 400u
-
 /* Lowest virtual address the sweep will consider. The identity-mapped kernel
  * region below PMM_MAX_BYTES is never a reclamation candidate, so the sweep
  * starts above it. Pages marked PAE_GLOBAL or PAE_SEALED are skipped too. */
@@ -53,11 +49,34 @@ uint32_t reclaim_pages_scanned(void);
 /* Total number of sweeps completed since boot. */
 uint32_t reclaim_sweeps_completed(void);
 
-/* Set the sweep cadence in PIT ticks (0 disables). Honors the 1991 inline
- * review TODO in 3GLRU.ASM asking for a configurable sweep frequency. */
+/* Phase-2 cadence decision outcomes. The waker acts on ARM; the sweep
+ * callback acts on DISARM vs STAY_ARMED. IDLE = leave the sweep stopped. */
+typedef enum {
+    RECLAIM_DEC_IDLE,
+    RECLAIM_DEC_ARM,
+    RECLAIM_DEC_STAY_ARMED,
+    RECLAIM_DEC_DISARM
+} reclaim_decision_t;
+
+/* Pure cadence map: free-frame percent (0..100) -> next sweep interval in ms.
+ * Returns 0 to mean "memory is plentiful, do not re-arm the sweep". Linear
+ * interpolation across the LOW_WM..HIGH_WM band; fast at/below LOW, idle
+ * at/above HIGH. No global state is read. See the design doc, section 3. */
+uint32_t reclaim_next_interval_for(uint32_t free_frac);
+
+/* Pure hysteresis decision: given whether the sweep is currently armed and the
+ * current free-frame percent, decide whether to arm, keep running, disarm, or
+ * stay idle. Honors the enable/disable gate (disabled => always IDLE). The
+ * LOW/HIGH watermark gap provides anti-flap hysteresis. See design doc 4. */
+reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_frac);
+
+/* Enable/disable gate for the pressure-gated sweep (repurposed from the old
+ * tick-interval setter, which had no callers). A nonzero argument enables
+ * pressure-gating (the default); 0 disables it: the waker keeps running but
+ * never arms the sweep, and any running sweep disarms on its next decision. */
 void reclaim_set_interval(uint32_t ticks);
 
-/* Current sweep interval in ticks (0 if disabled). */
+/* 1 if the pressure-gated sweep is enabled, 0 if disabled. */
 uint32_t reclaim_get_interval(void);
 
 #ifdef TINYOS_FAULT_INJECT
