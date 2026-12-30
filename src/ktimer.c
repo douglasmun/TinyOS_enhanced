@@ -32,8 +32,8 @@ void ktimer_init(void) {
     pool[KTIMER_MAX - 1].next = KT_NIL;   /* last free slot ends the list */
 }
 
-static __attribute__((unused)) uint16_t kt_id_slot(ktimer_id_t id) { return (uint16_t)((id & 0xFFFFu) - 1u); }
-static __attribute__((unused)) uint16_t kt_id_gen (ktimer_id_t id) { return (uint16_t)(id >> 16); }
+static uint16_t kt_id_slot(ktimer_id_t id) { return (uint16_t)((id & 0xFFFFu) - 1u); }
+static uint16_t kt_id_gen (ktimer_id_t id) { return (uint16_t)(id >> 16); }
 static ktimer_id_t kt_make_id(uint16_t slot, uint16_t gen) {
     return ((ktimer_id_t)gen << 16) | (ktimer_id_t)(slot + 1u);
 }
@@ -78,7 +78,33 @@ ktimer_id_t ktimer_add(uint32_t ms, ktimer_fn_t fn, void *arg) {
 }
 
 void ktimer_cancel(ktimer_id_t id) {
-    (void)id;                              /* implemented in Task 5 */
+    if (id == 0) { return; }
+    uint16_t slot = kt_id_slot(id);
+    if (slot >= KTIMER_MAX) { return; }
+
+    CRITICAL_SECTION_ENTER();
+    if (!pool[slot].active || pool[slot].gen != kt_id_gen(id)) {
+        CRITICAL_SECTION_EXIT();
+        return;                                /* stale / already fired */
+    }
+
+    /* Unlink from the chain, donating this node's delta to its successor so
+     * absolute deadlines of later timers are preserved. */
+    uint16_t prev = KT_NIL;
+    uint16_t cur  = head;
+    while (cur != KT_NIL && cur != slot) { prev = cur; cur = pool[cur].next; }
+    if (cur == slot) {
+        uint16_t nxt = pool[slot].next;
+        if (nxt != KT_NIL) { pool[nxt].delta += pool[slot].delta; }
+        if (prev == KT_NIL) { head = nxt; }
+        else                { pool[prev].next = nxt; }
+    }
+
+    pool[slot].active = 0;
+    pool[slot].gen++;                          /* invalidate this id too */
+    pool[slot].next = free_head;
+    free_head = slot;
+    CRITICAL_SECTION_EXIT();
 }
 
 void ktimer_service(uint32_t elapsed_ticks) {
@@ -224,6 +250,56 @@ void ktimer_selftest(void) {
         ok &= (kt_fire_tag[0] == 1 && kt_fire_tag[1] == 2);
         ok &= (head == KT_NIL);                      /* list drained */
         kt_test_line("multiple due timers fire in order", ok);
+        all_ok &= ok;
+    }
+
+    /* Task 5a: cancel the HEAD donates its delta to the new head. Timers at
+     * 2 and 5 ticks (chain deltas 2, 3). Cancel the head (2-tick) -> new head
+     * must have absolute deadline 5, i.e. delta 5. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ktimer_id_t a = ktimer_add(20, (ktimer_fn_t)0, 0);  /* 2 ticks */
+        ktimer_add(50, (ktimer_fn_t)0, 0);                  /* 5 ticks */
+        ktimer_cancel(a);
+        ok &= (kt_chain_count() == 1);
+        ok &= (head != KT_NIL && pool[head].delta == 5);
+        kt_test_line("cancel head donates delta", ok);
+        all_ok &= ok;
+    }
+
+    /* Task 5b: cancel a MIDDLE node fixes the successor's delta. Timers at
+     * 2,4,6 ticks (deltas 2,2,2). Cancel the 4-tick -> remaining absolute
+     * deadlines 2 and 6. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ktimer_add(20, (ktimer_fn_t)0, 0);                  /* 2 */
+        ktimer_id_t m = ktimer_add(40, (ktimer_fn_t)0, 0);  /* 4 */
+        ktimer_add(60, (ktimer_fn_t)0, 0);                  /* 6 */
+        ktimer_cancel(m);
+        int32_t acc = 0; int i = 0; int32_t want[2] = {2, 6}; int okacc = 1;
+        for (uint16_t c = head; c != KT_NIL && i < 2; c = pool[c].next, i++) {
+            acc += pool[c].delta; if (acc != want[i]) { okacc = 0; }
+        }
+        ok &= okacc && (kt_chain_count() == 2);
+        kt_test_line("cancel middle fixes successor", ok);
+        all_ok &= ok;
+    }
+
+    /* Task 5c: generation/ABA. Add a 1-tick timer, fire it (slot freed+reused),
+     * add a new timer that reuses the slot, then cancel the OLD id -> the new
+     * timer must survive. */
+    {
+        int ok = 1;
+        ktimer_init(); kt_fire_count = 0; kt_fire_idx = 0;
+        ktimer_id_t old = ktimer_add(10, kt_cb, 0);  /* 1 tick, slot 0 */
+        ktimer_service(1);                            /* fires, frees slot 0 */
+        ktimer_id_t neu = ktimer_add(50, kt_cb, 0);   /* reuses slot 0, gen++ */
+        ktimer_cancel(old);                           /* stale -> must no-op */
+        ok &= (neu != 0) && (kt_chain_count() == 1);  /* new timer intact */
+        ok &= (old != neu);                           /* ids differ by gen */
+        kt_test_line("stale id cancel is a no-op (ABA)", ok);
         all_ok &= ok;
     }
 
