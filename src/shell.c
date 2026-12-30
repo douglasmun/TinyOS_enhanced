@@ -16,6 +16,7 @@
 #include "edr_behavioral.h" /* edr_decay_gap_selftest, under TINYOS_FAULT_INJECT */
 #include "ide.h"            /* ide_lba_selftest, under TINYOS_FAULT_INJECT */
 #include "tcp.h"            /* tcp_state_selftest, under TINYOS_FAULT_INJECT */
+#include "reclaim.h"        /* reclaim_selftest, under TINYOS_FAULT_INJECT */
 #include "shell_fileops.h"
 #include "shell_search.h"
 #include "shell_monitor.h"
@@ -1080,6 +1081,12 @@ static void parse_and_execute(char* cmd_line) {
      * exist precisely for traffic a friendly network does not produce. */
     else if (strcmp(argv[0], "dnsforge") == 0) {
         dns_forge_response(argc > 1 ? argv[1] : "help");
+    }
+    /* verify-reclaim.sh only. Not in the command table, so it never appears in
+     * `help`. Runs the accessed-bit reclamation sweep selftest (phase 1,
+     * measurement) including the F-001 torn-write regression check. */
+    else if (strcmp(argv[0], "reclaimtest") == 0) {
+        reclaim_selftest();
     }
 #endif
     else if (strcmp(argv[0], "ping") == 0) {

@@ -436,6 +436,28 @@ void pae_get_mseal_stats(uint32_t* args, uint32_t* unmapped, uint32_t* pages);
 int pae_seal_memory(uint32_t vaddr_start, uint32_t size);
 
 /**
+ * @brief Atomically test-and-clear PAE_ACCESSED on a live PTE (reclamation sweep)
+ *
+ * Read-modify-write of one live 64-bit PAE PTE, with the whole RMW inside a
+ * single critical section so no interrupt can observe a torn entry on -m32.
+ * Clears PAE_ACCESSED if set and invalidates the TLB for @p virt (CR0.PG-gated).
+ * Frees/unmaps/moves nothing.
+ *
+ * @param pte  Pointer to the live PTE (e.g. from pae_get_pte()).
+ * @param virt Virtual address the PTE maps, for the invlpg.
+ * @return non-zero if the accessed bit was set (now cleared), zero otherwise.
+ */
+int pae_clear_accessed(volatile pae_pte_t* pte, uint32_t virt);
+
+#ifdef TINYOS_FAULT_INJECT
+/* F-001 regression probe accessors (fault-inject builds only; see pae.c).
+ * reclaim_selftest() step 7 resets the probe, drives one pae_clear_accessed()
+ * over a seeded A-bit, and asserts the store ran with interrupts masked. */
+void pae_f001_probe_reset(void);
+int  pae_f001_probe_masked_at_store(void);  /* 1 masked, 0 not, -1 never fired */
+#endif
+
+/**
  * @brief Check if a virtual address is sealed in a specific PDPT
  *
  * @param pdpt_phys Physical address of the target PDPT

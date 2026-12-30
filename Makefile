@@ -66,6 +66,7 @@ SRC := \
   src/entropy.c \
   src/aslr.c \
   src/pae.c \
+  src/reclaim.c \
   src/net.c \
   src/pci.c \
   src/e1000.c \
