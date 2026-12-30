@@ -18,10 +18,7 @@
 /*----------------------------------------------------------------------------
  * File-static state (counters-in-static-storage pattern, cf. supervisor.c).
  *--------------------------------------------------------------------------*/
-/* TEMP bridge: Task 1 removed this from reclaim.h; the later enable-gate task
- * deletes it together with reclaim_interval_ticks. */
-#define RECLAIM_DEFAULT_INTERVAL_TICKS 400u
-static uint32_t reclaim_interval_ticks = RECLAIM_DEFAULT_INTERVAL_TICKS;
+static int      reclaim_enabled          = 1;  /* phase-2 master gate; 0 = sweep off */
 static uint32_t reclaim_last_working_set = 0;  /* accessed pages, last sweep */
 static uint32_t reclaim_last_scanned     = 0;  /* present pages, last sweep  */
 static uint32_t reclaim_sweep_count      = 0;  /* sweeps completed           */
@@ -104,7 +101,7 @@ static int reclaim_page_is_candidate(pae_pte_t pte)
 
 void reclaim_init(void)
 {
-    reclaim_interval_ticks   = RECLAIM_DEFAULT_INTERVAL_TICKS;
+    reclaim_enabled          = 1;
     reclaim_last_working_set = 0;
     reclaim_last_scanned     = 0;
     reclaim_sweep_count      = 0;
@@ -163,8 +160,22 @@ uint32_t reclaim_working_set_pages(void) { return reclaim_last_working_set; }
 uint32_t reclaim_pages_scanned(void)     { return reclaim_last_scanned; }
 uint32_t reclaim_sweeps_completed(void)  { return reclaim_sweep_count; }
 
-void reclaim_set_interval(uint32_t ticks) { reclaim_interval_ticks = ticks; }
-uint32_t reclaim_get_interval(void)       { return reclaim_interval_ticks; }
+void reclaim_set_interval(uint32_t ticks) { reclaim_enabled = (ticks != 0u); }
+uint32_t reclaim_get_interval(void)       { return reclaim_enabled ? 1u : 0u; }
+
+reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_fraction)
+{
+    if (!reclaim_enabled) {
+        return RECLAIM_DEC_IDLE;                 /* disabled: never run */
+    }
+    if (!armed && free_fraction <= RECLAIM_LOW_WM) {
+        return RECLAIM_DEC_ARM;                   /* idle, pressure appeared */
+    }
+    if (armed && free_fraction >= RECLAIM_HIGH_WM) {
+        return RECLAIM_DEC_DISARM;                /* plentiful again, stop */
+    }
+    return armed ? RECLAIM_DEC_STAY_ARMED : RECLAIM_DEC_IDLE;
+}
 
 /*============================================================================
  * Self-test (verify-reclaim.sh only; not in the shell command table).
@@ -323,6 +334,28 @@ void reclaim_selftest(void)
 
     ok = (reclaim_next_interval_for(30) == 0u);                     /* above HIGH */
     reclaim_test_line("interval: 30% -> idle", ok);  all_ok &= ok;
+
+    /* Phase-2: hysteresis decision reclaim_sweep_decision(armed, free%). */
+    ok = (reclaim_sweep_decision(0, 20) == RECLAIM_DEC_IDLE);        /* in band, idle stays idle */
+    reclaim_test_line("decision: idle+20% -> idle", ok);  all_ok &= ok;
+
+    ok = (reclaim_sweep_decision(0, 8)  == RECLAIM_DEC_ARM);         /* below LOW -> arm */
+    reclaim_test_line("decision: idle+8% -> arm", ok);  all_ok &= ok;
+
+    ok = (reclaim_sweep_decision(1, 20) == RECLAIM_DEC_STAY_ARMED);  /* in band, keep going */
+    reclaim_test_line("decision: armed+20% -> stay", ok);  all_ok &= ok;
+
+    ok = (reclaim_sweep_decision(1, 30) == RECLAIM_DEC_DISARM);      /* above HIGH -> disarm */
+    reclaim_test_line("decision: armed+30% -> disarm", ok);  all_ok &= ok;
+
+    /* Disable gate: a running sweep must quiesce on its next decision. */
+    reclaim_set_interval(0);
+    ok = (reclaim_get_interval() == 0u)
+      && (reclaim_sweep_decision(1, 5) == RECLAIM_DEC_IDLE);
+    reclaim_test_line("decision: disabled+armed+5% -> idle", ok);  all_ok &= ok;
+    reclaim_set_interval(1);   /* restore the default for any later assertion */
+    ok = (reclaim_get_interval() == 1u);
+    reclaim_test_line("set_interval re-enables", ok);  all_ok &= ok;
 
     kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
