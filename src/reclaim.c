@@ -188,6 +188,9 @@ reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_fraction)
  * identity map or any live user mapping. 2 GiB + 64 KiB. */
 #define RECLAIM_TEST_VA 0x80010000u
 
+/* Selftest view of the phase-2 arm flag (FI build only). */
+int reclaim_sweep_armed_for_test(void);
+
 static void reclaim_test_line(const char *name, int ok)
 {
     kprintf("[RECLAIM] %s: %s\n", name, ok ? "PASS" : "FAIL");
@@ -357,21 +360,65 @@ void reclaim_selftest(void)
     ok = (reclaim_get_interval() == 1u);
     reclaim_test_line("set_interval re-enables", ok);  all_ok &= ok;
 
+    /* Phase-2 boot state: timer_start arms the waker, not the sweep. On this
+     * (plentiful) FI boot the sweep must be idle immediately after start. */
+    reclaim_timer_start();
+    ok = (reclaim_sweep_armed_for_test() == 0);
+    reclaim_test_line("boot: sweep idle after timer_start (waker armed)", ok);
+    all_ok &= ok;
+
     kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 
 #endif /* TINYOS_FAULT_INJECT */
 
-#define RECLAIM_SWEEP_INTERVAL_MS 1000   /* 1 s measurement cadence */
+/*============================================================================
+ * Phase-2 two-timer cadence: a fixed-interval waker that arms the sweep only
+ * under pressure, and a self-re-arming sweep whose interval decays with
+ * recovering free memory and which disarms itself when memory is plentiful.
+ *==========================================================================*/
+#define RECLAIM_WAKER_MS 3000u            /* fixed waker heartbeat */
 
-static void reclaim_timer_cb(void *arg) {
+static volatile int sweep_armed = 0;      /* 1 while the pressure sweep is live */
+
+static void reclaim_waker_cb(void *arg);
+static void reclaim_sweep_cb(void *arg);
+
+/* Waker: always re-arms itself. Arms the sweep only on the idle->armed edge
+ * (sweep not already running AND pressure at/below LOW). Never touches a
+ * running sweep. */
+static void reclaim_waker_cb(void *arg)
+{
     (void)arg;
-    reclaim_sweep();                     /* phase-1: measure only */
-    /* Self re-arm. Pool-full returns 0 and simply skips a cycle; the next
-     * successful add resumes cadence. Phase-2 will gate + decay this. */
-    ktimer_add(RECLAIM_SWEEP_INTERVAL_MS, reclaim_timer_cb, NULL);
+    if (reclaim_sweep_decision(sweep_armed, free_frac()) == RECLAIM_DEC_ARM) {
+        sweep_armed = 1;
+        ktimer_add(RECLAIM_SWEEP_FAST_MS, reclaim_sweep_cb, NULL);
+    }
+    ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
 }
 
-void reclaim_timer_start(void) {
-    ktimer_add(RECLAIM_SWEEP_INTERVAL_MS, reclaim_timer_cb, NULL);
+/* Sweep: measure, then decide. STAY_ARMED re-arms at the pressure-scaled
+ * interval; anything else disarms and lets the waker re-wake under pressure. */
+static void reclaim_sweep_cb(void *arg)
+{
+    (void)arg;
+    reclaim_sweep();                               /* phase-1 measurement */
+
+    if (reclaim_sweep_decision(sweep_armed, free_frac()) == RECLAIM_DEC_STAY_ARMED) {
+        uint32_t next = reclaim_next_interval();   /* scaled; nonzero in-band */
+        if (next != 0u) {
+            ktimer_add(next, reclaim_sweep_cb, NULL);
+            return;
+        }
+    }
+    sweep_armed = 0;                               /* disarm; waker rewakes */
 }
+
+void reclaim_timer_start(void)
+{
+    ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+}
+
+#ifdef TINYOS_FAULT_INJECT
+int reclaim_sweep_armed_for_test(void) { return sweep_armed; }
+#endif
