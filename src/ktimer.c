@@ -82,10 +82,41 @@ void ktimer_cancel(ktimer_id_t id) {
 }
 
 void ktimer_service(uint32_t elapsed_ticks) {
-    (void)elapsed_ticks;                   /* implemented in Task 4 */
+    CRITICAL_SECTION_ENTER();
+    if (head == KT_NIL) { CRITICAL_SECTION_EXIT(); return; }
+    pool[head].delta -= (int32_t)elapsed_ticks;
+
+    while (head != KT_NIL && pool[head].delta <= 0) {
+        uint16_t slot  = head;
+        head           = pool[slot].next;      /* unlink before firing */
+        int32_t  carry = pool[slot].delta;     /* <= 0 overshoot */
+        ktimer_fn_t fn = pool[slot].fn;
+        void       *arg = pool[slot].arg;
+
+        pool[slot].active = 0;
+        pool[slot].gen++;                       /* invalidate old id (ABA) */
+        pool[slot].next = free_head;            /* return slot to free-list */
+        free_head = slot;
+
+        if (head != KT_NIL) { pool[head].delta += carry; }  /* propagate */
+
+        CRITICAL_SECTION_EXIT();                /* fire with IRQs enabled */
+        if (fn) { fn(arg); }
+        CRITICAL_SECTION_ENTER();               /* re-take for the next pop */
+    }
+    CRITICAL_SECTION_EXIT();
 }
 
 #ifdef TINYOS_FAULT_INJECT
+static volatile int kt_fire_count;
+static volatile int kt_fire_tag[8];
+static volatile int kt_fire_idx;
+static void kt_cb(void *arg) {
+    int t = (int)(intptr_t)arg;
+    if (kt_fire_idx < 8) { kt_fire_tag[kt_fire_idx++] = t; }
+    kt_fire_count++;
+}
+
 /* Emits one tagged serial line and folds the result into the verdict. */
 static void kt_test_line(const char *name, int ok) {
     kprintf("[KTIMER] %s: %s\n", name, ok ? "PASS" : "FAIL");
@@ -150,6 +181,49 @@ void ktimer_selftest(void) {
         }
         ok &= (i == 3) && (kt_chain_count() == 3);
         kt_test_line("insert keeps sorted delta-chain", ok);
+        all_ok &= ok;
+    }
+
+    /* Task 4a: fire timing. 5-tick timer fires only on the 5th service tick. */
+    {
+        int ok = 1;
+        ktimer_init(); kt_fire_count = 0; kt_fire_idx = 0;
+        ktimer_add(50, kt_cb, (void*)(intptr_t)1);   /* 5 ticks */
+        for (int i = 0; i < 4; i++) { ktimer_service(1); }
+        ok &= (kt_fire_count == 0);                  /* not yet */
+        ktimer_service(1);
+        ok &= (kt_fire_count == 1);                  /* fires on 5th */
+        kt_test_line("one-shot fires on exact tick", ok);
+        all_ok &= ok;
+    }
+
+    /* Task 4b: carry/overshoot. Timers at 3 and 5 ticks; one service(4) fires
+     * the first and leaves the second with remaining delta 1 (absorbed the
+     * 1-tick overshoot), NOT 2. */
+    {
+        int ok = 1;
+        ktimer_init(); kt_fire_count = 0; kt_fire_idx = 0;
+        ktimer_add(30, kt_cb, (void*)(intptr_t)1);   /* 3 ticks */
+        ktimer_add(50, kt_cb, (void*)(intptr_t)2);   /* 5 ticks */
+        ktimer_service(4);
+        ok &= (kt_fire_count == 1);                  /* only the 3-tick one */
+        ok &= (head != KT_NIL && pool[head].delta == 1);
+        kt_test_line("overshoot carries to next timer", ok);
+        all_ok &= ok;
+    }
+
+    /* Task 4c: multi-expire in one service. Timers at 2 and 3 ticks; one
+     * service(5) fires BOTH, in order 1 then 2. */
+    {
+        int ok = 1;
+        ktimer_init(); kt_fire_count = 0; kt_fire_idx = 0;
+        ktimer_add(20, kt_cb, (void*)(intptr_t)1);   /* 2 ticks */
+        ktimer_add(30, kt_cb, (void*)(intptr_t)2);   /* 3 ticks */
+        ktimer_service(5);
+        ok &= (kt_fire_count == 2);
+        ok &= (kt_fire_tag[0] == 1 && kt_fire_tag[1] == 2);
+        ok &= (head == KT_NIL);                      /* list drained */
+        kt_test_line("multiple due timers fire in order", ok);
         all_ok &= ok;
     }
 
