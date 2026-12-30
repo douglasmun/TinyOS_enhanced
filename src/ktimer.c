@@ -44,3 +44,42 @@ void ktimer_cancel(ktimer_id_t id) {
 void ktimer_service(uint32_t elapsed_ticks) {
     (void)elapsed_ticks;                   /* implemented in Task 4 */
 }
+
+#ifdef TINYOS_FAULT_INJECT
+/* Emits one tagged serial line and folds the result into the verdict. */
+static __attribute__((unused)) void kt_test_line(const char *name, int ok) {
+    kprintf("[KTIMER] %s: %s\n", name, ok ? "PASS" : "FAIL");
+}
+
+/* Count free slots by walking the free-list (used by leak/exhaustion tests). */
+static __attribute__((unused)) int kt_free_count(void) {
+    int n = 0;
+    for (uint16_t c = free_head; c != KT_NIL; c = pool[c].next) {
+        n++;
+        if (n > KTIMER_MAX) { return -1; }   /* cycle guard */
+    }
+    return n;
+}
+
+/* Count active timers by walking the delta-chain. */
+static __attribute__((unused)) int kt_chain_count(void) {
+    int n = 0;
+    for (uint16_t c = head; c != KT_NIL; c = pool[c].next) {
+        n++;
+        if (n > KTIMER_MAX) { return -1; }   /* cycle guard */
+    }
+    return n;
+}
+
+void ktimer_selftest(void) {
+    int all_ok = 1;
+    ktimer_init();   /* known-clean start, independent of boot registrations */
+    kprintf("[KTIMER] selftest start\n");
+
+    /* Tasks 3-7 insert their assertions here, each:
+     *   ok = <condition>; kt_test_line("<name>", ok); all_ok &= ok;
+     * and reset state with ktimer_init() between independent tests. */
+
+    kprintf("[KTIMER] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
+}
+#endif /* TINYOS_FAULT_INJECT */
