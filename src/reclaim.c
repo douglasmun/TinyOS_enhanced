@@ -18,6 +18,9 @@
 /*----------------------------------------------------------------------------
  * File-static state (counters-in-static-storage pattern, cf. supervisor.c).
  *--------------------------------------------------------------------------*/
+/* TEMP bridge: Task 1 removed this from reclaim.h; the later enable-gate task
+ * deletes it together with reclaim_interval_ticks. */
+#define RECLAIM_DEFAULT_INTERVAL_TICKS 400u
 static uint32_t reclaim_interval_ticks = RECLAIM_DEFAULT_INTERVAL_TICKS;
 static uint32_t reclaim_last_working_set = 0;  /* accessed pages, last sweep */
 static uint32_t reclaim_last_scanned     = 0;  /* present pages, last sweep  */
@@ -36,6 +39,49 @@ static uint32_t reclaim_sweep_count      = 0;  /* sweeps completed           */
  * resumed on the next sweep via a saved cursor. */
 #define RECLAIM_MAX_PAGES_PER_SWEEP 16384u
 static uint32_t reclaim_cursor = RECLAIM_SCAN_START;
+
+/*----------------------------------------------------------------------------
+ * Phase-2 pressure-gated cadence.
+ *   LOW_WM/HIGH_WM are free-frame percentages. At/below LOW the sweep runs at
+ *   SWEEP_FAST_MS; between LOW and HIGH the interval scales linearly up to
+ *   SWEEP_SLOW_MS; at/above HIGH the sweep goes idle (interval 0). The LOW/HIGH
+ *   gap is the anti-flap hysteresis band. See doc/superpowers/specs.
+ *--------------------------------------------------------------------------*/
+#define RECLAIM_LOW_WM        10u     /* free% at/below: max pressure, fast  */
+#define RECLAIM_HIGH_WM       25u     /* free% at/above: no pressure, idle   */
+#define RECLAIM_SWEEP_FAST_MS 1000u   /* cadence at/below LOW_WM             */
+#define RECLAIM_SWEEP_SLOW_MS 8000u   /* cadence just under HIGH_WM          */
+
+/* Current free-frame percentage (0..100). Defensive: total==0 (pre-pmm-init)
+ * reads as plentiful; 64-bit intermediate so free*100 cannot wrap a uint32. */
+static uint32_t free_frac(void)
+{
+    uint32_t total = pmm_total_frames();
+    if (total == 0u) {
+        return 100u;
+    }
+    return (uint32_t)(((uint64_t)pmm_free_frames() * 100u) / total);
+}
+
+uint32_t reclaim_next_interval_for(uint32_t free_fraction)
+{
+    if (free_fraction <= RECLAIM_LOW_WM) {
+        return RECLAIM_SWEEP_FAST_MS;
+    }
+    if (free_fraction >= RECLAIM_HIGH_WM) {
+        return 0u;                                   /* idle: do not re-arm */
+    }
+    uint32_t span = RECLAIM_HIGH_WM - RECLAIM_LOW_WM;            /* 15 */
+    uint32_t pos  = free_fraction - RECLAIM_LOW_WM;             /* 1..14 */
+    return RECLAIM_SWEEP_FAST_MS
+         + (RECLAIM_SWEEP_SLOW_MS - RECLAIM_SWEEP_FAST_MS) * pos / span;
+}
+
+/* Production cadence: the pure map applied to the live free-frame percentage. */
+uint32_t reclaim_next_interval(void)
+{
+    return reclaim_next_interval_for(free_frac());
+}
 
 /*----------------------------------------------------------------------------
  * reclaim_page_is_candidate - phase-1 inclusion test for one PTE.
@@ -261,6 +307,22 @@ void reclaim_selftest(void)
 
     pae_unmap_page(RECLAIM_TEST_VA);
     pmm_free(frame);
+
+    /* Phase-2: pure cadence map reclaim_next_interval_for(free%). */
+    ok = (reclaim_next_interval_for(5)  == RECLAIM_SWEEP_FAST_MS);
+    reclaim_test_line("interval: 5% -> fast", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(10) == RECLAIM_SWEEP_FAST_MS);  /* LOW boundary inclusive */
+    reclaim_test_line("interval: 10% -> fast", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(17) == 4266u);                  /* midband exact */
+    reclaim_test_line("interval: 17% -> 4266ms", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(25) == 0u);                     /* HIGH boundary inclusive */
+    reclaim_test_line("interval: 25% -> idle", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(30) == 0u);                     /* above HIGH */
+    reclaim_test_line("interval: 30% -> idle", ok);  all_ok &= ok;
 
     kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }

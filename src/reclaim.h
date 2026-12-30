@@ -66,6 +66,10 @@ typedef enum {
  * at/above HIGH. No global state is read. See doc/superpowers/specs/2026-12-30-reclaim-phase2-pressure-gated-sweep-design.md, section 3. */
 uint32_t reclaim_next_interval_for(uint32_t free_frac);
 
+/* Production cadence: reclaim_next_interval_for applied to the live free-frame
+ * percentage (reads pmm). 0 means "go idle". */
+uint32_t reclaim_next_interval(void);
+
 /* Pure hysteresis decision: given whether the sweep is currently armed and the
  * current free-frame percent, decide whether to arm, keep running, disarm, or
  * stay idle. Honors the enable/disable gate (disabled => always IDLE). The
