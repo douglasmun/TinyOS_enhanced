@@ -67,6 +67,7 @@ SRC := \
   src/aslr.c \
   src/pae.c \
   src/reclaim.c \
+  src/ktimer.c \
   src/net.c \
   src/pci.c \
   src/e1000.c \
