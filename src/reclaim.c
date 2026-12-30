@@ -180,6 +180,11 @@ reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_fraction)
 /*============================================================================
  * Self-test (verify-reclaim.sh only; not in the shell command table).
  *==========================================================================*/
+/* Phase-2 arm state + callback fwd decls (hoisted: the FI selftest uses them). */
+static volatile int sweep_armed = 0;      /* 1 while the pressure sweep is live */
+static void reclaim_waker_cb(void *arg);
+static void reclaim_sweep_cb(void *arg);
+
 #ifdef TINYOS_FAULT_INJECT
 
 #include "critical.h"  /* CRITICAL_SECTION_ENTER/EXIT (selftest bit-seed) */
@@ -190,6 +195,7 @@ reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_fraction)
 
 /* Selftest view of the phase-2 arm flag (FI build only). */
 int reclaim_sweep_armed_for_test(void);
+int reclaim_try_arm_sweep_for_test(void);
 
 static void reclaim_test_line(const char *name, int ok)
 {
@@ -367,6 +373,25 @@ void reclaim_selftest(void)
     reclaim_test_line("boot: sweep idle after timer_start (waker armed)", ok);
     all_ok &= ok;
 
+    /* Phase-2: a full timer pool must NOT leave the sweep armed-with-nothing-
+     * pending. Exhaust the pool, then the arm step must report disarmed. */
+    {
+        ktimer_id_t held[64];
+        int nheld = 0;
+        ktimer_id_t id;
+        while (nheld < 64 &&
+               (id = ktimer_add(60000u, reclaim_sweep_cb, NULL)) != 0) {
+            held[nheld++] = id;
+        }
+        ok = (reclaim_try_arm_sweep_for_test() == 0);   /* pool full => no arm */
+        reclaim_test_line("pool-full: arm step leaves sweep disarmed", ok);
+        all_ok &= ok;
+        for (int i = 0; i < nheld; i++) {
+            ktimer_cancel(held[i]);
+        }
+        sweep_armed = 0;   /* leave clean for any later assertion / boot */
+    }
+
     kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 
@@ -379,11 +404,6 @@ void reclaim_selftest(void)
  *==========================================================================*/
 #define RECLAIM_WAKER_MS 3000u            /* fixed waker heartbeat */
 
-static volatile int sweep_armed = 0;      /* 1 while the pressure sweep is live */
-
-static void reclaim_waker_cb(void *arg);
-static void reclaim_sweep_cb(void *arg);
-
 /* Waker: always re-arms itself. Arms the sweep only on the idle->armed edge
  * (sweep not already running AND pressure at/below LOW). Never touches a
  * running sweep. */
@@ -391,8 +411,12 @@ static void reclaim_waker_cb(void *arg)
 {
     (void)arg;
     if (reclaim_sweep_decision(sweep_armed, free_frac()) == RECLAIM_DEC_ARM) {
-        sweep_armed = 1;
-        ktimer_add(RECLAIM_SWEEP_FAST_MS, reclaim_sweep_cb, NULL);
+        /* Arm only if a sweep is actually scheduled; a full timer pool must
+         * not leave sweep_armed set with nothing pending (that would wedge
+         * the sweep permanently, since ARM only fires when !armed). */
+        if (ktimer_add(RECLAIM_SWEEP_FAST_MS, reclaim_sweep_cb, NULL) != 0) {
+            sweep_armed = 1;
+        }
     }
     ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
 }
@@ -406,8 +430,9 @@ static void reclaim_sweep_cb(void *arg)
 
     if (reclaim_sweep_decision(sweep_armed, free_frac()) == RECLAIM_DEC_STAY_ARMED) {
         uint32_t next = reclaim_next_interval();   /* scaled; nonzero in-band */
-        if (next != 0u) {
-            ktimer_add(next, reclaim_sweep_cb, NULL);
+        /* Re-arm only if the add succeeds; a failed add disarms so the waker
+         * can retry, rather than leaving us armed with nothing pending. */
+        if (next != 0u && ktimer_add(next, reclaim_sweep_cb, NULL) != 0) {
             return;
         }
     }
@@ -421,4 +446,16 @@ void reclaim_timer_start(void)
 
 #ifdef TINYOS_FAULT_INJECT
 int reclaim_sweep_armed_for_test(void) { return sweep_armed; }
+
+/* Selftest seam: run the waker's "arm the sweep" step once, unconditionally
+ * (bypassing the pressure decision and pmm), and report the resulting armed
+ * flag. Lets the pool-full path be tested without controlling free memory. */
+int reclaim_try_arm_sweep_for_test(void)
+{
+    sweep_armed = 0;
+    if (ktimer_add(RECLAIM_SWEEP_FAST_MS, reclaim_sweep_cb, NULL) != 0) {
+        sweep_armed = 1;
+    }
+    return sweep_armed;
+}
 #endif
