@@ -17,6 +17,7 @@
 #include "ide.h"            /* ide_lba_selftest, under TINYOS_FAULT_INJECT */
 #include "tcp.h"            /* tcp_state_selftest, under TINYOS_FAULT_INJECT */
 #include "reclaim.h"        /* reclaim_selftest, under TINYOS_FAULT_INJECT */
+#include "ktimer.h"         /* ktimer_selftest, under TINYOS_FAULT_INJECT */
 #include "shell_fileops.h"
 #include "shell_search.h"
 #include "shell_monitor.h"
@@ -1087,6 +1088,10 @@ static void parse_and_execute(char* cmd_line) {
      * measurement) including the F-001 torn-write regression check. */
     else if (strcmp(argv[0], "reclaimtest") == 0) {
         reclaim_selftest();
+    }
+    /* verify-ktimer.sh only. Not in the command table, so never in `help`. */
+    else if (strcmp(argv[0], "ktimertest") == 0) {
+        ktimer_selftest();
     }
 #endif
     else if (strcmp(argv[0], "ping") == 0) {
