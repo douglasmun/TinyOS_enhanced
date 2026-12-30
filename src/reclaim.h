@@ -1,5 +1,5 @@
 /*=============================================================================
- *  reclaim.h - TinyOS Page Accessed-Bit Reclamation Sweep (phase 1: measure)
+ *  reclaim.h - TinyOS Page Accessed-Bit Reclamation Sweep (phase 2: pressure-gated measure)
  *=============================================================================
  *
  * PURPOSE:
@@ -35,8 +35,10 @@ void reclaim_init(void);
  * the timer bottom-half (timer_softirq_run), i.e. ktimerd task context. */
 void reclaim_sweep(void);
 
-/* Register the periodic phase-1 measurement sweep on ktimer. Call once at
- * boot, after ktimer_init(). The sweep re-arms itself. */
+/* Arm the phase-2 pressure waker on ktimer. Call once at boot, after
+ * ktimer_init(). The fixed-interval waker re-arms itself and arms the
+ * measurement sweep only under memory pressure; the sweep then re-arms at a
+ * pressure-scaled interval and disarms when free memory recovers. */
 void reclaim_timer_start(void);
 
 /* Working-set estimate from the most recently completed sweep: number of

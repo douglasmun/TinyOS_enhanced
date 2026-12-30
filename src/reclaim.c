@@ -1,5 +1,5 @@
 /*=============================================================================
- *  reclaim.c - TinyOS Page Accessed-Bit Reclamation Sweep (phase 1: measure)
+ *  reclaim.c - TinyOS Page Accessed-Bit Reclamation Sweep (phase 2: pressure-gated measure)
  *=============================================================================
  *
  * PURPOSE:
@@ -7,6 +7,11 @@
  *   working set. Reads-and-clears PAE_ACCESSED over candidate pages and keeps
  *   counters. Frees/unmaps/moves nothing. See doc/RECLAIM_SWEEP_DESIGN.md and
  *   the prior art it adapts (Win3.1 core/kernel/3GLRU.ASM:lrusweep, 1987).
+ *
+ *   Phase 2 gates the sweep cadence on pmm free-frame pressure: a fixed waker
+ *   arms a decaying sweep only under pressure, and the sweep disarms itself
+ *   when free memory recovers past the high watermark. Measurement-only still;
+ *   frees nothing. See doc/superpowers/specs/2026-12-30-reclaim-phase2-pressure-gated-sweep-design.md.
  *===========================================================================*/
 
 #include "reclaim.h"
