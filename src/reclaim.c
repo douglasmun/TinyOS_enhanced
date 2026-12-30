@@ -1,5 +1,5 @@
 /*=============================================================================
- *  reclaim.c - TinyOS Page Accessed-Bit Reclamation Sweep (phase 1: measure)
+ *  reclaim.c - TinyOS Page Accessed-Bit Reclamation Sweep (phase 2: pressure-gated measure)
  *=============================================================================
  *
  * PURPOSE:
@@ -7,6 +7,11 @@
  *   working set. Reads-and-clears PAE_ACCESSED over candidate pages and keeps
  *   counters. Frees/unmaps/moves nothing. See doc/RECLAIM_SWEEP_DESIGN.md and
  *   the prior art it adapts (Win3.1 core/kernel/3GLRU.ASM:lrusweep, 1987).
+ *
+ *   Phase 2 gates the sweep cadence on pmm free-frame pressure: a fixed waker
+ *   arms a decaying sweep only under pressure, and the sweep disarms itself
+ *   when free memory recovers past the high watermark. Measurement-only still;
+ *   frees nothing. See doc/superpowers/specs/2026-12-30-reclaim-phase2-pressure-gated-sweep-design.md.
  *===========================================================================*/
 
 #include "reclaim.h"
@@ -18,7 +23,7 @@
 /*----------------------------------------------------------------------------
  * File-static state (counters-in-static-storage pattern, cf. supervisor.c).
  *--------------------------------------------------------------------------*/
-static uint32_t reclaim_interval_ticks = RECLAIM_DEFAULT_INTERVAL_TICKS;
+static int      reclaim_enabled          = 1;  /* phase-2 master gate; 0 = sweep off */
 static uint32_t reclaim_last_working_set = 0;  /* accessed pages, last sweep */
 static uint32_t reclaim_last_scanned     = 0;  /* present pages, last sweep  */
 static uint32_t reclaim_sweep_count      = 0;  /* sweeps completed           */
@@ -36,6 +41,49 @@ static uint32_t reclaim_sweep_count      = 0;  /* sweeps completed           */
  * resumed on the next sweep via a saved cursor. */
 #define RECLAIM_MAX_PAGES_PER_SWEEP 16384u
 static uint32_t reclaim_cursor = RECLAIM_SCAN_START;
+
+/*----------------------------------------------------------------------------
+ * Phase-2 pressure-gated cadence.
+ *   LOW_WM/HIGH_WM are free-frame percentages. At/below LOW the sweep runs at
+ *   SWEEP_FAST_MS; between LOW and HIGH the interval scales linearly up to
+ *   SWEEP_SLOW_MS; at/above HIGH the sweep goes idle (interval 0). The LOW/HIGH
+ *   gap is the anti-flap hysteresis band. See doc/superpowers/specs.
+ *--------------------------------------------------------------------------*/
+#define RECLAIM_LOW_WM        10u     /* free% at/below: max pressure, fast  */
+#define RECLAIM_HIGH_WM       25u     /* free% at/above: no pressure, idle   */
+#define RECLAIM_SWEEP_FAST_MS 1000u   /* cadence at/below LOW_WM             */
+#define RECLAIM_SWEEP_SLOW_MS 8000u   /* cadence just under HIGH_WM          */
+
+/* Current free-frame percentage (0..100). Defensive: total==0 (pre-pmm-init)
+ * reads as plentiful; 64-bit intermediate so free*100 cannot wrap a uint32. */
+static uint32_t free_frac(void)
+{
+    uint32_t total = pmm_total_frames();
+    if (total == 0u) {
+        return 100u;
+    }
+    return (uint32_t)(((uint64_t)pmm_free_frames() * 100u) / total);
+}
+
+uint32_t reclaim_next_interval_for(uint32_t free_fraction)
+{
+    if (free_fraction <= RECLAIM_LOW_WM) {
+        return RECLAIM_SWEEP_FAST_MS;
+    }
+    if (free_fraction >= RECLAIM_HIGH_WM) {
+        return 0u;                                   /* idle: do not re-arm */
+    }
+    uint32_t span = RECLAIM_HIGH_WM - RECLAIM_LOW_WM;            /* 15 */
+    uint32_t pos  = free_fraction - RECLAIM_LOW_WM;             /* 1..14 */
+    return RECLAIM_SWEEP_FAST_MS
+         + (RECLAIM_SWEEP_SLOW_MS - RECLAIM_SWEEP_FAST_MS) * pos / span;
+}
+
+/* Production cadence: the pure map applied to the live free-frame percentage. */
+uint32_t reclaim_next_interval(void)
+{
+    return reclaim_next_interval_for(free_frac());
+}
 
 /*----------------------------------------------------------------------------
  * reclaim_page_is_candidate - phase-1 inclusion test for one PTE.
@@ -58,7 +106,7 @@ static int reclaim_page_is_candidate(pae_pte_t pte)
 
 void reclaim_init(void)
 {
-    reclaim_interval_ticks   = RECLAIM_DEFAULT_INTERVAL_TICKS;
+    reclaim_enabled          = 1;
     reclaim_last_working_set = 0;
     reclaim_last_scanned     = 0;
     reclaim_sweep_count      = 0;
@@ -117,12 +165,31 @@ uint32_t reclaim_working_set_pages(void) { return reclaim_last_working_set; }
 uint32_t reclaim_pages_scanned(void)     { return reclaim_last_scanned; }
 uint32_t reclaim_sweeps_completed(void)  { return reclaim_sweep_count; }
 
-void reclaim_set_interval(uint32_t ticks) { reclaim_interval_ticks = ticks; }
-uint32_t reclaim_get_interval(void)       { return reclaim_interval_ticks; }
+void reclaim_set_interval(uint32_t ticks) { reclaim_enabled = (ticks != 0u); }
+uint32_t reclaim_get_interval(void)       { return reclaim_enabled ? 1u : 0u; }
+
+reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_fraction)
+{
+    if (!reclaim_enabled) {
+        return RECLAIM_DEC_IDLE;                 /* disabled: never run */
+    }
+    if (!armed && free_fraction <= RECLAIM_LOW_WM) {
+        return RECLAIM_DEC_ARM;                   /* idle, pressure appeared */
+    }
+    if (armed && free_fraction >= RECLAIM_HIGH_WM) {
+        return RECLAIM_DEC_DISARM;                /* plentiful again, stop */
+    }
+    return armed ? RECLAIM_DEC_STAY_ARMED : RECLAIM_DEC_IDLE;
+}
 
 /*============================================================================
  * Self-test (verify-reclaim.sh only; not in the shell command table).
  *==========================================================================*/
+/* Phase-2 arm state + callback fwd decls (hoisted: the FI selftest uses them). */
+static volatile int sweep_armed = 0;      /* 1 while the pressure sweep is live */
+static void reclaim_waker_cb(void *arg);
+static void reclaim_sweep_cb(void *arg);
+
 #ifdef TINYOS_FAULT_INJECT
 
 #include "critical.h"  /* CRITICAL_SECTION_ENTER/EXIT (selftest bit-seed) */
@@ -130,6 +197,10 @@ uint32_t reclaim_get_interval(void)       { return reclaim_interval_ticks; }
 /* A scratch VA inside the candidate window, chosen to not collide with the
  * identity map or any live user mapping. 2 GiB + 64 KiB. */
 #define RECLAIM_TEST_VA 0x80010000u
+
+/* Selftest view of the phase-2 arm flag (FI build only). */
+int reclaim_sweep_armed_for_test(void);
+int reclaim_try_arm_sweep_for_test(void);
 
 static void reclaim_test_line(const char *name, int ok)
 {
@@ -262,21 +333,134 @@ void reclaim_selftest(void)
     pae_unmap_page(RECLAIM_TEST_VA);
     pmm_free(frame);
 
+    /* Phase-2: pure cadence map reclaim_next_interval_for(free%). */
+    ok = (reclaim_next_interval_for(5)  == RECLAIM_SWEEP_FAST_MS);
+    reclaim_test_line("interval: 5% -> fast", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(10) == RECLAIM_SWEEP_FAST_MS);  /* LOW boundary inclusive */
+    reclaim_test_line("interval: 10% -> fast", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(17) == 4266u);                  /* midband exact */
+    reclaim_test_line("interval: 17% -> 4266ms", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(25) == 0u);                     /* HIGH boundary inclusive */
+    reclaim_test_line("interval: 25% -> idle", ok);  all_ok &= ok;
+
+    ok = (reclaim_next_interval_for(30) == 0u);                     /* above HIGH */
+    reclaim_test_line("interval: 30% -> idle", ok);  all_ok &= ok;
+
+    /* Phase-2: hysteresis decision reclaim_sweep_decision(armed, free%). */
+    ok = (reclaim_sweep_decision(0, 20) == RECLAIM_DEC_IDLE);        /* in band, idle stays idle */
+    reclaim_test_line("decision: idle+20% -> idle", ok);  all_ok &= ok;
+
+    ok = (reclaim_sweep_decision(0, 8)  == RECLAIM_DEC_ARM);         /* below LOW -> arm */
+    reclaim_test_line("decision: idle+8% -> arm", ok);  all_ok &= ok;
+
+    ok = (reclaim_sweep_decision(1, 20) == RECLAIM_DEC_STAY_ARMED);  /* in band, keep going */
+    reclaim_test_line("decision: armed+20% -> stay", ok);  all_ok &= ok;
+
+    ok = (reclaim_sweep_decision(1, 30) == RECLAIM_DEC_DISARM);      /* above HIGH -> disarm */
+    reclaim_test_line("decision: armed+30% -> disarm", ok);  all_ok &= ok;
+
+    /* Disable gate: a running sweep must quiesce on its next decision. */
+    reclaim_set_interval(0);
+    ok = (reclaim_get_interval() == 0u)
+      && (reclaim_sweep_decision(1, 5) == RECLAIM_DEC_IDLE);
+    reclaim_test_line("decision: disabled+armed+5% -> idle", ok);  all_ok &= ok;
+    reclaim_set_interval(1);   /* restore the default for any later assertion */
+    ok = (reclaim_get_interval() == 1u);
+    reclaim_test_line("set_interval re-enables", ok);  all_ok &= ok;
+
+    /* Phase-2 boot state: timer_start arms the waker, not the sweep. On this
+     * (plentiful) FI boot the sweep must be idle immediately after start. */
+    reclaim_timer_start();
+    ok = (reclaim_sweep_armed_for_test() == 0);
+    reclaim_test_line("boot: sweep idle after timer_start (waker armed)", ok);
+    all_ok &= ok;
+
+    /* Phase-2: a full timer pool must NOT leave the sweep armed-with-nothing-
+     * pending. Exhaust the pool, then the arm step must report disarmed. */
+    {
+        ktimer_id_t held[64];
+        int nheld = 0;
+        ktimer_id_t id;
+        while (nheld < 64 &&
+               (id = ktimer_add(60000u, reclaim_sweep_cb, NULL)) != 0) {
+            held[nheld++] = id;
+        }
+        ok = (reclaim_try_arm_sweep_for_test() == 0);   /* pool full => no arm */
+        reclaim_test_line("pool-full: arm step leaves sweep disarmed", ok);
+        all_ok &= ok;
+        for (int i = 0; i < nheld; i++) {
+            ktimer_cancel(held[i]);
+        }
+        sweep_armed = 0;   /* leave clean for any later assertion / boot */
+    }
+
     kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 
 #endif /* TINYOS_FAULT_INJECT */
 
-#define RECLAIM_SWEEP_INTERVAL_MS 1000   /* 1 s measurement cadence */
+/*============================================================================
+ * Phase-2 two-timer cadence: a fixed-interval waker that arms the sweep only
+ * under pressure, and a self-re-arming sweep whose interval decays with
+ * recovering free memory and which disarms itself when memory is plentiful.
+ *==========================================================================*/
+#define RECLAIM_WAKER_MS 3000u            /* fixed waker heartbeat */
 
-static void reclaim_timer_cb(void *arg) {
+/* Waker: always re-arms itself. Arms the sweep only on the idle->armed edge
+ * (sweep not already running AND pressure at/below LOW). Never touches a
+ * running sweep. */
+static void reclaim_waker_cb(void *arg)
+{
     (void)arg;
-    reclaim_sweep();                     /* phase-1: measure only */
-    /* Self re-arm. Pool-full returns 0 and simply skips a cycle; the next
-     * successful add resumes cadence. Phase-2 will gate + decay this. */
-    ktimer_add(RECLAIM_SWEEP_INTERVAL_MS, reclaim_timer_cb, NULL);
+    if (reclaim_sweep_decision(sweep_armed, free_frac()) == RECLAIM_DEC_ARM) {
+        /* Arm only if a sweep is actually scheduled; a full timer pool must
+         * not leave sweep_armed set with nothing pending (that would wedge
+         * the sweep permanently, since ARM only fires when !armed). */
+        if (ktimer_add(RECLAIM_SWEEP_FAST_MS, reclaim_sweep_cb, NULL) != 0) {
+            sweep_armed = 1;
+        }
+    }
+    ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
 }
 
-void reclaim_timer_start(void) {
-    ktimer_add(RECLAIM_SWEEP_INTERVAL_MS, reclaim_timer_cb, NULL);
+/* Sweep: measure, then decide. STAY_ARMED re-arms at the pressure-scaled
+ * interval; anything else disarms and lets the waker re-wake under pressure. */
+static void reclaim_sweep_cb(void *arg)
+{
+    (void)arg;
+    reclaim_sweep();                               /* phase-1 measurement */
+
+    if (reclaim_sweep_decision(sweep_armed, free_frac()) == RECLAIM_DEC_STAY_ARMED) {
+        uint32_t next = reclaim_next_interval();   /* scaled; nonzero in-band */
+        /* Re-arm only if the add succeeds; a failed add disarms so the waker
+         * can retry, rather than leaving us armed with nothing pending. */
+        if (next != 0u && ktimer_add(next, reclaim_sweep_cb, NULL) != 0) {
+            return;
+        }
+    }
+    sweep_armed = 0;                               /* disarm; waker rewakes */
 }
+
+void reclaim_timer_start(void)
+{
+    ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+}
+
+#ifdef TINYOS_FAULT_INJECT
+int reclaim_sweep_armed_for_test(void) { return sweep_armed; }
+
+/* Selftest seam: run the waker's "arm the sweep" step once, unconditionally
+ * (bypassing the pressure decision and pmm), and report the resulting armed
+ * flag. Lets the pool-full path be tested without controlling free memory. */
+int reclaim_try_arm_sweep_for_test(void)
+{
+    sweep_armed = 0;
+    if (ktimer_add(RECLAIM_SWEEP_FAST_MS, reclaim_sweep_cb, NULL) != 0) {
+        sweep_armed = 1;
+    }
+    return sweep_armed;
+}
+#endif
