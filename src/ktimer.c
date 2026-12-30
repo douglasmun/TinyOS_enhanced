@@ -333,6 +333,6 @@ void ktimer_selftest(void) {
         all_ok &= ok;
     }
 
-    kprintf("[KTIMER] VERDICT:%s\n", all_ok ? "PASS" : "FAIL");
+    kprintf("[KTIMER] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 #endif /* TINYOS_FAULT_INJECT */
