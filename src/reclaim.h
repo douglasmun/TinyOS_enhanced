@@ -27,8 +27,8 @@
  * starts above it. Pages marked PAE_GLOBAL or PAE_SEALED are skipped too. */
 /* (concrete start/end are chosen in reclaim.c from PMM_MAX_BYTES; see there) */
 
-/* Zero all counters and set the interval to the default. Call once at boot,
- * alongside the other subsystem *_init() calls in kernel.c. */
+/* Zero all counters and leave the pressure-gated sweep enabled by default.
+ * Call once at boot, alongside the other subsystem *_init() calls in kernel.c. */
 void reclaim_init(void);
 
 /* Perform one measurement pass over the candidate VA range. Safe to call from
@@ -49,8 +49,10 @@ uint32_t reclaim_pages_scanned(void);
 /* Total number of sweeps completed since boot. */
 uint32_t reclaim_sweeps_completed(void);
 
-/* Phase-2 cadence decision outcomes. The waker acts on ARM; the sweep
- * callback acts on DISARM vs STAY_ARMED. IDLE = leave the sweep stopped. */
+/* Phase-2 cadence decision outcomes. The waker arms only on ARM. The sweep
+ * callback re-arms only on STAY_ARMED and stops (disarms) on anything else
+ * (IDLE or DISARM). When disabled, reclaim_sweep_decision always returns IDLE
+ * regardless of armed state, so the callback then stops the sweep. */
 typedef enum {
     RECLAIM_DEC_IDLE,
     RECLAIM_DEC_ARM,
@@ -61,13 +63,13 @@ typedef enum {
 /* Pure cadence map: free-frame percent (0..100) -> next sweep interval in ms.
  * Returns 0 to mean "memory is plentiful, do not re-arm the sweep". Linear
  * interpolation across the LOW_WM..HIGH_WM band; fast at/below LOW, idle
- * at/above HIGH. No global state is read. See the design doc, section 3. */
+ * at/above HIGH. No global state is read. See doc/superpowers/specs/2026-12-30-reclaim-phase2-pressure-gated-sweep-design.md, section 3. */
 uint32_t reclaim_next_interval_for(uint32_t free_frac);
 
 /* Pure hysteresis decision: given whether the sweep is currently armed and the
  * current free-frame percent, decide whether to arm, keep running, disarm, or
  * stay idle. Honors the enable/disable gate (disabled => always IDLE). The
- * LOW/HIGH watermark gap provides anti-flap hysteresis. See design doc 4. */
+ * LOW/HIGH watermark gap provides anti-flap hysteresis. See doc/superpowers/specs/2026-12-30-reclaim-phase2-pressure-gated-sweep-design.md, section 4. */
 reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_frac);
 
 /* Enable/disable gate for the pressure-gated sweep (repurposed from the old
