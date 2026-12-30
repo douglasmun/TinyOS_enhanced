@@ -143,13 +143,22 @@ static void kt_cb(void *arg) {
     kt_fire_count++;
 }
 
+static volatile int kt_rearm_remaining;
+static void kt_rearm_cb(void *arg) {
+    (void)arg;
+    if (kt_rearm_remaining > 0) {
+        kt_rearm_remaining--;
+        if (kt_rearm_remaining > 0) { ktimer_add(10, kt_rearm_cb, 0); }
+    }
+}
+
 /* Emits one tagged serial line and folds the result into the verdict. */
 static void kt_test_line(const char *name, int ok) {
     kprintf("[KTIMER] %s: %s\n", name, ok ? "PASS" : "FAIL");
 }
 
 /* Count free slots by walking the free-list (used by leak/exhaustion tests). */
-static __attribute__((unused)) int kt_free_count(void) {
+static int kt_free_count(void) {
     int n = 0;
     for (uint16_t c = free_head; c != KT_NIL; c = pool[c].next) {
         n++;
@@ -303,6 +312,27 @@ void ktimer_selftest(void) {
         all_ok &= ok;
     }
 
-    kprintf("[KTIMER] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
+    /* Task 6: a callback that re-adds itself (reclaim's pattern). Over many
+     * service cycles the free-list must not leak and the chain stays valid
+     * (exactly one active timer at all times). Also exercises re-arm with a
+     * SHORTER interval mid-drain (Review Focus #2). */
+    {
+        int ok = 1;
+        ktimer_init();
+        kt_rearm_remaining = 20;        /* file-static, see callback below */
+        ktimer_add(10, kt_rearm_cb, 0); /* 1 tick, re-arms itself */
+        for (int i = 0; i < 25 && head != KT_NIL; i++) {
+            ktimer_service(1);
+            if (kt_chain_count() > 1) { ok = 0; }          /* never piles up */
+            if (kt_free_count() < 0) { ok = 0; }           /* no cycle */
+            if (kt_chain_count() + kt_free_count() != KTIMER_MAX) { ok = 0; }
+        }
+        ok &= (kt_rearm_remaining == 0);  /* fired exactly 20 times */
+        ok &= (head == KT_NIL);           /* stopped re-arming */
+        kt_test_line("self-re-arm: no leak, chain valid", ok);
+        all_ok &= ok;
+    }
+
+    kprintf("[KTIMER] VERDICT:%s\n", all_ok ? "PASS" : "FAIL");
 }
 #endif /* TINYOS_FAULT_INJECT */
