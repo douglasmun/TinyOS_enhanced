@@ -191,8 +191,11 @@ void ktimer_selftest(void) {
     {
         int ok;
         ktimer_init();
+        ktimer_add(0, (ktimer_fn_t)0, 0);
+        ok = (pool[head].delta == 1);        /* ms==0 clamps to 1 tick (Review Focus #3) */
+        ktimer_init();
         ktimer_add(1, (ktimer_fn_t)0, 0);
-        ok = (pool[head].delta == 1);
+        ok &= (pool[head].delta == 1);
         ktimer_init();
         ktimer_add(11, (ktimer_fn_t)0, 0);
         ok &= (pool[head].delta == 2);
