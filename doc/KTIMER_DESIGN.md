@@ -246,6 +246,39 @@ ordering.
 Wiring `reclaim_timer_start()` into boot makes the sweep run continuously at 1 Hz in
 **all** builds (measurement-only; no eviction). This is intended (D7).
 
+### 6.5 Reserved slots (periodic timers that must not starve)
+
+The reclaim waker (§6.4) re-arms itself every cycle through the general pool, so under
+pool pressure its `ktimer_add` can return `0` and the periodic cadence is lost for good.
+The pool is therefore partitioned: `KTIMER_MAX = 32`, `KTIMER_RESERVED = 2`,
+`KTIMER_GENERAL = 30`. `ktimer_add` draws **only** from the general region `[0, 30)`;
+the reserved slots `[30, 32)` are never on the general free-list, so no amount of
+general-pool exhaustion can touch them.
+
+```c
+typedef uint32_t ktimer_reservation_t;       /* 0 = none */
+
+ktimer_reservation_t ktimer_reserve(void);   /* 0 if no reserved slot is free */
+void ktimer_rearm_reserved(ktimer_reservation_t r, uint32_t ms,
+                           ktimer_fn_t fn, void *arg);  /* cannot fail for a valid r */
+void ktimer_release(ktimer_reservation_t r); /* return the slot */
+```
+
+Lifecycle: `ktimer_reserve` once at boot, then `ktimer_rearm_reserved` (including from
+inside the timer's own callback), then `ktimer_release` when the owner is done.
+`ktimer_rearm_reserved` replaces any pending arm of that slot.
+
+The handle uses the same encoding as `ktimer_id_t`: `(gen << 16) | (slot + 1)`. The key
+difference from a general slot: a reserved slot's generation is **not** bumped when the
+timer fires, only on `ktimer_release`. The handle therefore stays valid across fires,
+which is what lets a periodic timer re-arm into the same slot indefinitely instead of
+returning it to the free-list (general slots bump gen on fire and are freed) and
+competing for it again. A stale or released handle is a safe no-op, as with cancel.
+
+First and currently only user: reclaim's pressure waker (`src/reclaim.c`) reserves a
+slot at boot and re-arms through `ktimer_rearm_reserved`. Only if the reserved region
+is exhausted at boot does it fall back to general `ktimer_add`.
+
 ## 7. Error handling
 
 All paths defined; no undefined behaviour.
@@ -289,6 +322,10 @@ test flips to FAIL), per the project testing convention:
    *Mutation:* drop the gen check in cancel → new timer wrongly cancelled → FAIL.
 6. **Pool exhaustion** — fill all `KTIMER_MAX`; assert the next `ktimer_add` returns `0`
    and the existing list is intact.
+7. **Reserved slots (§6.5)** — FI selftests cover reserve/rearm/release (handle survives
+   a fire; stale handle is a no-op), "`ktimer_add` never returns a reserved slot" (even
+   with the general pool exhausted), and the reclaim reserved-waker plus its
+   general-`ktimer_add` fallback when the reserved region is exhausted at boot.
 
 ## 9. Files touched
 
@@ -296,7 +333,7 @@ test flips to FAIL), per the project testing convention:
 |------|--------|
 | `src/ktimer.c`, `src/ktimer.h` | new — API + selftest |
 | `src/interrupts.c` | +~4 lines in `timer_softirq_run` (ktimer_service + `last_serviced`) |
-| `src/reclaim.c`, `src/reclaim.h` | `reclaim_timer_cb` + `reclaim_timer_start` |
+| `src/reclaim.c`, `src/reclaim.h` | `reclaim_timer_cb` + `reclaim_timer_start`; waker now consumes the reservation API (§6.5) |
 | `src/kernel.c` | `ktimer_init()` + `reclaim_timer_start()` at boot |
 | `src/shell.c` | hidden `ktimertest` command (fault-inject) |
 | `Makefile` | `src/ktimer.c` in SRC |
