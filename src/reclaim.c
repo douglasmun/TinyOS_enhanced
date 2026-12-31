@@ -187,6 +187,7 @@ reclaim_decision_t reclaim_sweep_decision(int armed, uint32_t free_fraction)
  *==========================================================================*/
 /* Phase-2 arm state + callback fwd decls (hoisted: the FI selftest uses them). */
 static volatile int sweep_armed = 0;      /* 1 while the pressure sweep is live */
+static ktimer_reservation_t waker_res = 0;   /* dedicated slot for the waker */
 static void reclaim_waker_cb(void *arg);
 static void reclaim_sweep_cb(void *arg);
 
@@ -201,6 +202,7 @@ static void reclaim_sweep_cb(void *arg);
 /* Selftest view of the phase-2 arm flag (FI build only). */
 int reclaim_sweep_armed_for_test(void);
 int reclaim_try_arm_sweep_for_test(void);
+int reclaim_waker_reserved_for_test(void);
 
 static void reclaim_test_line(const char *name, int ok)
 {
@@ -397,6 +399,32 @@ void reclaim_selftest(void)
         sweep_armed = 0;   /* leave clean for any later assertion / boot */
     }
 
+    /* The boot waker claims a reserved slot (so its re-arm can't lose to
+     * general pool pressure). */
+    {
+        ktimer_init();
+        reclaim_timer_start();
+        ok = (reclaim_waker_reserved_for_test() == 1);
+        reclaim_test_line("boot waker holds a reserved slot", ok);
+        all_ok &= ok;
+    }
+
+    /* Fallback: with the reserved region exhausted, reclaim_timer_start must
+     * still arm a waker (via general ktimer_add), not boot waker-less. */
+    {
+        ktimer_init();
+        ktimer_reservation_t h1 = ktimer_reserve();
+        ktimer_reservation_t h2 = ktimer_reserve();   /* KTIMER_RESERVED = 2 */
+        (void)h1; (void)h2;
+        reclaim_timer_start();                        /* reserve() returns 0 */
+        ok = (reclaim_waker_reserved_for_test() == 0);  /* took fallback */
+        reclaim_test_line("waker fallback arms when reservations exhausted", ok);
+        all_ok &= ok;
+        /* restore a normal reserved-slot waker for any later boot use */
+        ktimer_init();
+        reclaim_timer_start();
+    }
+
     kprintf("[RECLAIM] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 
@@ -423,7 +451,11 @@ static void reclaim_waker_cb(void *arg)
             sweep_armed = 1;
         }
     }
-    ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+    if (waker_res != 0) {
+        ktimer_rearm_reserved(waker_res, RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+    } else {
+        ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);   /* fallback path */
+    }
 }
 
 /* Sweep: measure, then decide. STAY_ARMED re-arms at the pressure-scaled
@@ -446,11 +478,20 @@ static void reclaim_sweep_cb(void *arg)
 
 void reclaim_timer_start(void)
 {
-    ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+    waker_res = ktimer_reserve();
+    if (waker_res != 0) {
+        ktimer_rearm_reserved(waker_res, RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+    } else {
+        /* No reserved slot available (misconfig): fall back to a general
+         * self-re-arm so boot still gets a waker, accepting the old
+         * pool-exhaustion limitation only in this degenerate case. */
+        ktimer_add(RECLAIM_WAKER_MS, reclaim_waker_cb, NULL);
+    }
 }
 
 #ifdef TINYOS_FAULT_INJECT
 int reclaim_sweep_armed_for_test(void) { return sweep_armed; }
+int reclaim_waker_reserved_for_test(void) { return waker_res != 0; }
 
 /* Selftest seam: run the waker's "arm the sweep" step once, unconditionally
  * (bypassing the pressure decision and pmm), and report the resulting armed
