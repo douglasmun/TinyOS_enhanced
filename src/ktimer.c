@@ -2,8 +2,10 @@
 #include "critical.h"     /* CRITICAL_SECTION_ENTER / EXIT */
 #include "kprintf.h"      /* kprintf for the selftest / warnings */
 
-#define KTIMER_MAX 32
-#define KT_NIL     0xFFFFu
+#define KTIMER_MAX      32u
+#define KTIMER_RESERVED 2u                              /* dedicated slots */
+#define KTIMER_GENERAL  (KTIMER_MAX - KTIMER_RESERVED)  /* general free-list */
+#define KT_NIL          0xFFFFu
 
 typedef struct {
     uint16_t    next;     /* successor slot index, KT_NIL = end of chain */
@@ -17,19 +19,25 @@ typedef struct {
 static ktimer_node_t pool[KTIMER_MAX];
 static uint16_t      head;        /* earliest timer, KT_NIL if empty */
 static uint16_t      free_head;   /* free-list head                  */
+static uint16_t reserved_free;    /* reserved-region free-list head */
 
 void ktimer_init(void) {
     head = KT_NIL;
-    free_head = 0;
     for (uint16_t i = 0; i < KTIMER_MAX; i++) {
-        pool[i].next   = (uint16_t)(i + 1u);
         pool[i].gen    = 0;
         pool[i].delta  = 0;
         pool[i].fn     = 0;
         pool[i].arg    = 0;
         pool[i].active = 0;
+        /* link each slot into its own region's free-list */
+        pool[i].next = (uint16_t)(i + 1u);
     }
-    pool[KTIMER_MAX - 1].next = KT_NIL;   /* last free slot ends the list */
+    /* general region: [0, KTIMER_GENERAL), terminated at its last slot */
+    free_head = 0;
+    pool[KTIMER_GENERAL - 1u].next = KT_NIL;
+    /* reserved region: [KTIMER_GENERAL, KTIMER_MAX), its own list */
+    reserved_free = KTIMER_GENERAL;
+    pool[KTIMER_MAX - 1u].next = KT_NIL;
 }
 
 static uint16_t kt_id_slot(ktimer_id_t id) { return (uint16_t)((id & 0xFFFFu) - 1u); }
@@ -162,7 +170,17 @@ static int kt_free_count(void) {
     int n = 0;
     for (uint16_t c = free_head; c != KT_NIL; c = pool[c].next) {
         n++;
-        if (n > KTIMER_MAX) { return -1; }   /* cycle guard */
+        if (n > (int)KTIMER_MAX) { return -1; }   /* cycle guard */
+    }
+    return n;
+}
+
+/* Count free slots in the reserved region by walking reserved_free. */
+static int kt_reserved_free_count(void) {
+    int n = 0;
+    for (uint16_t c = reserved_free; c != KT_NIL; c = pool[c].next) {
+        n++;
+        if (n > (int)KTIMER_RESERVED) { return -1; }   /* cycle guard */
     }
     return n;
 }
@@ -172,7 +190,7 @@ static int kt_chain_count(void) {
     int n = 0;
     for (uint16_t c = head; c != KT_NIL; c = pool[c].next) {
         n++;
-        if (n > KTIMER_MAX) { return -1; }   /* cycle guard */
+        if (n > (int)KTIMER_MAX) { return -1; }   /* cycle guard */
     }
     return n;
 }
@@ -328,7 +346,7 @@ void ktimer_selftest(void) {
             ktimer_service(1);
             if (kt_chain_count() > 1) { ok = 0; }          /* never piles up */
             if (kt_free_count() < 0) { ok = 0; }           /* no cycle */
-            if (kt_chain_count() + kt_free_count() != KTIMER_MAX) { ok = 0; }
+            if (kt_chain_count() + kt_free_count() != (int)KTIMER_GENERAL) { ok = 0; }
         }
         ok &= (kt_rearm_remaining == 0);  /* fired exactly 20 times */
         ok &= (head == KT_NIL);           /* stopped re-arming */
@@ -341,17 +359,28 @@ void ktimer_selftest(void) {
     {
         int ok = 1;
         ktimer_init();
-        for (int i = 0; i < KTIMER_MAX; i++) {
+        for (int i = 0; i < (int)KTIMER_GENERAL; i++) {
             ktimer_id_t id = ktimer_add((uint32_t)((i + 1) * 10), (ktimer_fn_t)0, 0);
-            if (id == 0) { ok = 0; }        /* all KTIMER_MAX must succeed */
+            if (id == 0) { ok = 0; }        /* all general slots must succeed */
         }
         int chain_before = kt_chain_count();
         ktimer_id_t overflow = ktimer_add(10, (ktimer_fn_t)0, 0);
-        ok &= (overflow == 0);              /* 33rd add fails */
+        ok &= (overflow == 0);              /* general pool full -> add fails */
         ok &= (kt_chain_count() == chain_before);   /* chain untouched */
-        ok &= (kt_chain_count() == KTIMER_MAX);
-        ok &= (kt_free_count() == 0);       /* free-list empty, not corrupt */
+        ok &= (kt_chain_count() == (int)KTIMER_GENERAL);
+        ok &= (kt_free_count() == 0);       /* general free-list empty */
         kt_test_line("pool exhaustion leaves list intact", ok);
+        all_ok &= ok;
+    }
+
+    /* Partition: a fresh pool has KTIMER_GENERAL general-free slots and
+     * KTIMER_RESERVED reserved-free slots, with no overlap. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ok &= (kt_free_count() == (int)KTIMER_GENERAL);
+        ok &= (kt_reserved_free_count() == (int)KTIMER_RESERVED);
+        kt_test_line("partition: 30 general + 2 reserved free", ok);
         all_ok &= ok;
     }
 

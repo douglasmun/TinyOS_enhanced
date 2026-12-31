@@ -9,6 +9,11 @@
 typedef void (*ktimer_fn_t)(void *arg);
 typedef uint32_t ktimer_id_t;            /* 0 = invalid / none */
 
+/* A reservation handle for a dedicated periodic-timer slot. 0 = none.
+ * Unlike ktimer_id_t, a reservation survives the timer firing: its
+ * generation bumps only on ktimer_release, never on fire. */
+typedef uint32_t ktimer_reservation_t;
+
 /* Clear the pool and list. Call once at boot, before any ktimer_add. */
 void ktimer_init(void);
 
