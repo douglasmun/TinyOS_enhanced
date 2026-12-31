@@ -548,6 +548,25 @@ void ktimer_selftest(void) {
         all_ok &= ok;
     }
 
+    /* Structural guarantee: with a live reservation, exhausting the general
+     * pool makes ktimer_add fail -- it must NEVER hand out the reserved slot.
+     * Every id ktimer_add returns must map to a general-region slot. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ktimer_reservation_t r = ktimer_reserve();
+        (void)r;
+        for (int i = 0; i < (int)KTIMER_GENERAL; i++) {
+            ktimer_id_t id = ktimer_add((uint32_t)((i + 1) * 10), (ktimer_fn_t)0, 0);
+            ok &= (id != 0);
+            uint16_t slot = (uint16_t)((id & 0xFFFFu) - 1u);
+            ok &= (slot < KTIMER_GENERAL);     /* never a reserved slot */
+        }
+        ok &= (ktimer_add(10, (ktimer_fn_t)0, 0) == 0);  /* full -> fail, not steal */
+        kt_test_line("ktimer_add never allocates a reserved slot", ok);
+        all_ok &= ok;
+    }
+
     kprintf("[KTIMER] VERDICT: %s\n", all_ok ? "PASS" : "FAIL");
 }
 #endif /* TINYOS_FAULT_INJECT */
