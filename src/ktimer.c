@@ -115,6 +115,95 @@ void ktimer_cancel(ktimer_id_t id) {
     CRITICAL_SECTION_EXIT();
 }
 
+/* Insert an already-allocated, owned slot into the delta-chain at `ticks`.
+ * Caller holds the critical section. Mirrors ktimer_add's insert body. */
+static void kt_chain_insert(uint16_t slot, uint32_t ticks) {
+    uint16_t prev = KT_NIL;
+    uint16_t cur  = head;
+    int32_t  rem  = (int32_t)ticks;
+    while (cur != KT_NIL && pool[cur].delta <= rem) {
+        rem -= pool[cur].delta;
+        prev = cur;
+        cur  = pool[cur].next;
+    }
+    pool[slot].delta = rem;
+    pool[slot].next  = cur;
+    if (prev == KT_NIL) { head = slot; }
+    else                { pool[prev].next = slot; }
+    if (cur != KT_NIL)  { pool[cur].delta -= rem; }
+}
+
+/* Unlink `slot` from the delta-chain if present, donating its delta to the
+ * successor. Caller holds the critical section. Mirrors ktimer_cancel's
+ * unlink body but does NOT touch any free-list. */
+static void kt_chain_unlink(uint16_t slot) {
+    uint16_t prev = KT_NIL;
+    uint16_t cur  = head;
+    while (cur != KT_NIL && cur != slot) { prev = cur; cur = pool[cur].next; }
+    if (cur == slot) {
+        uint16_t nxt = pool[slot].next;
+        if (nxt != KT_NIL) { pool[nxt].delta += pool[slot].delta; }
+        if (prev == KT_NIL) { head = nxt; }
+        else                { pool[prev].next = nxt; }
+        pool[slot].active = 0;
+    }
+}
+
+ktimer_reservation_t ktimer_reserve(void) {
+    CRITICAL_SECTION_ENTER();
+    uint16_t slot = reserved_free;
+    if (slot == KT_NIL) {
+        CRITICAL_SECTION_EXIT();
+        return 0;                          /* reserved region exhausted */
+    }
+    reserved_free = pool[slot].next;
+    pool[slot].active = 0;                 /* reserved but not armed */
+    pool[slot].next   = KT_NIL;
+    ktimer_reservation_t r = kt_make_id(slot, pool[slot].gen);
+    CRITICAL_SECTION_EXIT();
+    return r;
+}
+
+/* Validate a reservation handle: slot in the reserved region and gen matches.
+ * Caller holds the critical section. Returns KT_NIL on mismatch. */
+static uint16_t kt_res_slot(ktimer_reservation_t r) {
+    if (r == 0) { return KT_NIL; }
+    uint16_t slot = kt_id_slot(r);
+    if (slot < KTIMER_GENERAL || slot >= KTIMER_MAX) { return KT_NIL; }
+    if (pool[slot].gen != kt_id_gen(r)) { return KT_NIL; }
+    return slot;
+}
+
+void ktimer_rearm_reserved(ktimer_reservation_t r, uint32_t ms,
+                           ktimer_fn_t fn, void *arg) {
+    uint32_t ticks = (ms + 9u) / 10u;
+    if (ticks == 0u) { ticks = 1u; }
+
+    CRITICAL_SECTION_ENTER();
+    uint16_t slot = kt_res_slot(r);
+    if (slot == KT_NIL) { CRITICAL_SECTION_EXIT(); return; }  /* stale: no-op */
+
+    if (pool[slot].active) { kt_chain_unlink(slot); }   /* replace pending arm */
+    pool[slot].fn     = fn;
+    pool[slot].arg    = arg;
+    pool[slot].active = 1;
+    kt_chain_insert(slot, ticks);
+    CRITICAL_SECTION_EXIT();
+}
+
+void ktimer_release(ktimer_reservation_t r) {
+    CRITICAL_SECTION_ENTER();
+    uint16_t slot = kt_res_slot(r);
+    if (slot == KT_NIL) { CRITICAL_SECTION_EXIT(); return; }
+
+    if (pool[slot].active) { kt_chain_unlink(slot); }
+    pool[slot].active = 0;
+    pool[slot].gen++;                      /* invalidate the handle */
+    pool[slot].next = reserved_free;       /* back to the reserved list */
+    reserved_free = slot;
+    CRITICAL_SECTION_EXIT();
+}
+
 void ktimer_service(uint32_t elapsed_ticks) {
     CRITICAL_SECTION_ENTER();
     if (head == KT_NIL) { CRITICAL_SECTION_EXIT(); return; }
@@ -128,9 +217,13 @@ void ktimer_service(uint32_t elapsed_ticks) {
         void       *arg = pool[slot].arg;
 
         pool[slot].active = 0;
-        pool[slot].gen++;                       /* invalidate old id (ABA) */
-        pool[slot].next = free_head;            /* return slot to free-list */
-        free_head = slot;
+        if (slot < KTIMER_GENERAL) {
+            pool[slot].gen++;                   /* ABA for general one-shot ids */
+            pool[slot].next = free_head;
+            free_head = slot;
+        }
+        /* reserved slot: leave gen (reservation handle must survive the fire);
+         * stays owned-idle until the owner re-arms or releases it. */
 
         if (head != KT_NIL) { pool[head].delta += carry; }  /* propagate */
 
@@ -381,6 +474,77 @@ void ktimer_selftest(void) {
         ok &= (kt_free_count() == (int)KTIMER_GENERAL);
         ok &= (kt_reserved_free_count() == (int)KTIMER_RESERVED);
         kt_test_line("partition: 30 general + 2 reserved free", ok);
+        all_ok &= ok;
+    }
+
+    /* Reserved: a reservation survives firing and re-arms under a FULL
+     * general pool; its slot never leaks to the general free-list. */
+    {
+        int ok = 1;
+        ktimer_init();
+        kt_fire_count = 0; kt_fire_idx = 0;
+        ktimer_reservation_t r = ktimer_reserve();
+        ok &= (r != 0);
+        /* fill ALL general slots so a general add would fail */
+        for (int i = 0; i < (int)KTIMER_GENERAL; i++) {
+            (void)ktimer_add((uint32_t)((i + 2) * 10), (ktimer_fn_t)0, 0);
+        }
+        ok &= (ktimer_add(10, (ktimer_fn_t)0, 0) == 0);   /* general full */
+        /* reserved arm still works under the full general pool */
+        ktimer_rearm_reserved(r, 10, kt_cb, (void*)(intptr_t)7);  /* 1 tick */
+        ok &= (kt_reserved_free_count() == (int)KTIMER_RESERVED - 1);
+        ktimer_service(1);
+        ok &= (kt_fire_count == 1 && kt_fire_tag[0] == 7);
+        /* after firing, the slot is owned-idle, NOT on the general list */
+        ok &= (kt_free_count() == 0);                     /* general still full */
+        ok &= (kt_reserved_free_count() == (int)KTIMER_RESERVED - 1); /* still owned */
+        /* re-arm the SAME reservation again -- proves it survived the fire */
+        ktimer_rearm_reserved(r, 10, kt_cb, (void*)(intptr_t)8);
+        ktimer_service(1);
+        ok &= (kt_fire_count == 2 && kt_fire_tag[1] == 8);
+        kt_test_line("reserved re-arms under full general pool", ok);
+        all_ok &= ok;
+    }
+
+    /* Reserved: re-arm while already pending replaces, does not double-insert. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ktimer_reservation_t r = ktimer_reserve();
+        ktimer_rearm_reserved(r, 100, (ktimer_fn_t)0, 0);  /* 10 ticks */
+        ktimer_rearm_reserved(r, 50,  (ktimer_fn_t)0, 0);  /* 5 ticks, replace */
+        ok &= (kt_chain_count() == 1);     /* exactly one chain node, not two */
+        ok &= (head != KT_NIL && pool[head].delta == 5);
+        kt_test_line("reserved re-arm replaces pending", ok);
+        all_ok &= ok;
+    }
+
+    /* Reserved: release returns the slot and invalidates the handle. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ktimer_reservation_t r = ktimer_reserve();
+        ok &= (kt_reserved_free_count() == (int)KTIMER_RESERVED - 1);
+        ktimer_rearm_reserved(r, 100, (ktimer_fn_t)0, 0);
+        ktimer_release(r);
+        ok &= (kt_chain_count() == 0);                         /* pending arm cancelled */
+        ok &= (kt_reserved_free_count() == (int)KTIMER_RESERVED); /* slot back */
+        ktimer_rearm_reserved(r, 10, (ktimer_fn_t)0, 0);       /* stale handle: no-op */
+        ok &= (kt_chain_count() == 0);
+        kt_test_line("release frees reserved slot, handle goes stale", ok);
+        all_ok &= ok;
+    }
+
+    /* Reserved: KTIMER_RESERVED reservations then one more returns 0. */
+    {
+        int ok = 1;
+        ktimer_init();
+        ktimer_reservation_t a = ktimer_reserve();
+        ktimer_reservation_t b = ktimer_reserve();
+        ok &= (a != 0 && b != 0 && a != b);
+        ok &= (ktimer_reserve() == 0);          /* reserved region exhausted */
+        ok &= (kt_reserved_free_count() == 0);
+        kt_test_line("reserve exhausts at KTIMER_RESERVED", ok);
         all_ok &= ok;
     }
 
