@@ -1225,7 +1225,8 @@ void kernel_main(uint32_t magic, uint32_t info_ptr) {
     }
 
     ktimer_init();          /* timer registration API; before ktimerd */
-    reclaim_timer_start();  /* 1 Hz phase-1 measurement sweep (self re-arms) */
+    reclaim_timer_start();  /* phase-2 pressure waker (3s); arms a decaying
+                               sweep only under pmm pressure, idle otherwise */
 
     /* Create ktimerd - runs the deferred timer bottom-half (tcp/dhcp/EDR/
      * reseed) in task context so it can't corrupt interrupted computations. */
