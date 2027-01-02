@@ -25,7 +25,8 @@ registers itself instead of needing a compiled-in hook.
 **Success looks like:**
 - `ktimer_add(ms, fn, arg) -> id` / `ktimer_cancel(id)` exist and work.
 - A real consumer (the phase-1 reclaim measurement sweep) registers via `ktimer_add`
-  and re-arms itself from inside its own callback.
+  and re-arms itself from inside its own callback. *(Superseded: phase-2 replaced
+  the unconditional 1 Hz sweep with a pressure-gated waker + decaying sweep — see §10.)*
 - `timer_softirq_run()` drives registered timers via `ktimer_service()`, in task
   context.
 - A fail-first, mutation-checked selftest proves ordering, fire-timing, overshoot
@@ -60,7 +61,7 @@ Grounding facts from the current tree:
 | D4 | **Generation-tagged ids** (`gen << 16 \| (slot+1)`). `ktimer_cancel` on a stale/fired/invalid id is a safe no-op. | Closes the timer-ID ABA hazard: a one-shot that fired and whose slot was reused cannot be cancelled by accident. Mirrors Win386's "cancel handle 0 is a legal no-op" ergonomics. |
 | D5 | **Data structure: sorted delta-list**, index-linked through the static pool (Approach A). | The algorithm the task is about; O(1) head-check per service, O(n) insert for n ≤ 32. Index links keep it heap-free and relocation-safe. |
 | D6 | **Scope: add API + migrate reclaim only.** The four existing hooks stay in `timer_softirq_run()` this PR; their removal is a clean follow-up. | Small blast radius; proves the API on one real consumer without touching four working subsystems' timing at once. |
-| D7 | **Reclaim sweep runs in production** (all builds), 1 Hz. | Phase-1 is measurement-only; a continuous 1 Hz working-set measurement pass is what phase-1 is *for*, and gives `ktimer` a real production consumer from day one. Cost: one PTE accessed-bit pass per second. |
+| D7 | **Reclaim sweep runs in production** (all builds), 1 Hz. *(Phase-1 decision; superseded by phase-2 — see §10.)* | Phase-1 is measurement-only; a continuous 1 Hz working-set measurement pass is what phase-1 is *for*, and gives `ktimer` a real production consumer from day one. Cost: one PTE accessed-bit pass per second. Phase-2 replaced the unconditional 1 Hz re-arm with a pressure-gated waker (3 s) that arms a decaying sweep only under `pmm` pressure. |
 
 Explicitly **out of scope** (YAGNI; each a separate future change): per-task timer
 queues, native periodic timers, timer-wheel, and note 02 §2/§3/§4 (transient priority
@@ -244,7 +245,9 @@ ordering.
 
 **Behavior change (flagged):** `reclaim_sweep()` is today invoked only by the selftest.
 Wiring `reclaim_timer_start()` into boot makes the sweep run continuously at 1 Hz in
-**all** builds (measurement-only; no eviction). This is intended (D7).
+**all** builds (measurement-only; no eviction). This is intended (D7). *(Superseded by
+phase-2: `reclaim_timer_start()` now arms a 3 s pressure waker, not an unconditional
+1 Hz sweep; the sweep runs only under `pmm` pressure and its interval decays. See §10.)*
 
 ## 7. Error handling
 
